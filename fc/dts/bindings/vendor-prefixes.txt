@@ -1,0 +1,2 @@
+# Projektets egna devicetree-prefix (se ../../drivers/).
+drone	Drone FC (sim-drivrutiner)

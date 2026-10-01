@@ -1,0 +1,32 @@
+menu "Drone FC drivers"
+
+config DRONE_SIM_IMU
+	bool "Simulerad IMU över UDP (Isaac Lab-bryggan)"
+	default y
+	depends on DT_HAS_DRONE_SIM_IMU_ENABLED
+	depends on SENSOR && NET_SOCKETS
+
+if DRONE_SIM_IMU
+
+config DRONE_SIM_IMU_THREAD_PRIORITY
+	int "Prioritet för sim-IMU:ns mottagartråd"
+	default 2
+	help
+	  Motsvarar en riktig IMU:s DRDY-avbrott, så den ska ligga över
+	  applikationstrådarna.
+
+config DRONE_SIM_IMU_THREAD_STACK_SIZE
+	int "Stackstorlek för sim-IMU:ns mottagartråd"
+	default 2048
+
+endif
+
+config DRONE_SIM_PWM
+	bool "Simulerad PWM över UDP (Isaac Lab-bryggan)"
+	default y
+	depends on DT_HAS_DRONE_SIM_PWM_ENABLED
+	depends on PWM && NET_SOCKETS
+
+endmenu
+
+source "Kconfig.zephyr"

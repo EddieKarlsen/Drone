@@ -1,21 +1,44 @@
 # Zephyr / west build output
 build/
+build-*/
+build_*/
+twister-out*/
 *.elf
 *.exe
+compile_commands.json
 
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
 # Isaac Sim / Omniverse caches (kept outside repo already, but just in case)
 *.usd.cache
 kit_cache/
 
-# Editors
+# Isaac Lab / RL-träning (fas 4): loggar, checkpoints, experiment-tracking
+logs/
+outputs/
+runs/
+wandb/
+
+# ROS 2 / colcon (fas 2) — build/ täcks redan ovan
+install/
+log/
+
+# Loggar och lokala miljöfiler
+*.log
+.env
+
+# Editors / verktyg
 .vscode/
 .idea/
-
-# custom filer
-PROJECT_GOALS.md
-launch_hover_env.py
+.cache/
+*.swp
+*~
+.DS_Store

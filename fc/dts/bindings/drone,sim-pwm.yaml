@@ -1,0 +1,32 @@
+description: |
+  Simulerad PWM-controller som skickar motor-duty till Isaac Lab-bryggan
+  (../sim/) över UDP. Duty räknas som pulse/period per kanal. Ett paket
+  med alla kanaler skickas när den sista kanalen skrivs, så mixern ska
+  skriva kanal 0..N-1 i ordning varje kontrollcykel.
+
+compatible: "drone,sim-pwm"
+
+include: [pwm-controller.yaml, base.yaml]
+
+properties:
+  "#pwm-cells":
+    const: 2
+    description: |
+      - kanal (motorindex)
+      - period i ns
+  frequency:
+    type: int
+    required: true
+    description: Frekvens för den (låtsade) underliggande timern, i Hz.
+  remote-port:
+    type: int
+    required: true
+    description: UDP-port på localhost som sim lyssnar på.
+  channels:
+    type: int
+    default: 4
+    description: Antal motorkanaler (max 8).
+
+pwm-cells:
+  - channel
+  - period

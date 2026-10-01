@@ -1,0 +1,16 @@
+description: |
+  Simulerad IMU som tar emot sensordata från Isaac Lab-bryggan (../sim/)
+  över UDP. Exponerar accelerometer/gyro via Zephyrs vanliga sensor-API
+  och signalerar ny data med SENSOR_TRIG_DATA_READY, precis som en riktig
+  IMU:s DRDY-avbrott. Ground truth (attityd, position, hastighet) finns
+  som extra kanaler, se include/drone/sim_imu.h.
+
+compatible: "drone,sim-imu"
+
+include: [sensor-device.yaml]
+
+properties:
+  port:
+    type: int
+    required: true
+    description: Lokal UDP-port att ta emot sim-state på.

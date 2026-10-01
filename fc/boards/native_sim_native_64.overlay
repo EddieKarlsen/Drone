@@ -1,0 +1,35 @@
+/*
+ * Sim-koppling: IMU och motorer går via UDP-bryggan mot Isaac Lab
+ * (../../sim/launch_hover_env.py). På riktig hårdvara byts den här
+ * filen mot en board-overlay med riktig IMU och riktig PWM/DShot —
+ * applikationskoden pratar bara med alias `imu0` och `zephyr,user`-pwms.
+ */
+
+#include <zephyr/dt-bindings/pwm/pwm.h>
+
+/ {
+	sim_imu: sim-imu {
+		compatible = "drone,sim-imu";
+		port = <5601>;
+	};
+
+	sim_pwm: sim-pwm {
+		compatible = "drone,sim-pwm";
+		#pwm-cells = <2>;
+		frequency = <1000000>;
+		remote-port = <5602>;
+		channels = <4>;
+	};
+
+	aliases {
+		imu0 = &sim_imu;
+	};
+
+	/* Motor 0..3 i samma ordning som sim:ens thruster_names. */
+	zephyr,user {
+		pwms = <&sim_pwm 0 PWM_USEC(2500)>,
+		       <&sim_pwm 1 PWM_USEC(2500)>,
+		       <&sim_pwm 2 PWM_USEC(2500)>,
+		       <&sim_pwm 3 PWM_USEC(2500)>;
+	};
+};

@@ -6,11 +6,33 @@ Kör med det redan installerade Isaac Lab-venvet:
 ~/ISAC/.venv/bin/python3 sim/launch_hover_env.py
 ```
 
-**Status: skriven men INTE körd i den här sessionen.** Isaac Sim-uppstart
-är tungt (GPU, minuter i kallstart), så den är inte startad/verifierad
-här — kör och felsök interaktivt, det är lättare med Kit-fönstret uppe än
-blint. Första körningen laddar ner NTNU ARL-Robot-1-modellen från NVIDIAs
-publika cloud-Nucleus, så internet krävs då.
+Snabbtest av bryggan utan Isaac/GPU (vertikal punktmassa, startar direkt):
+
+```sh
+python3 sim/fake_sim.py --duration 5
+```
+
+## Filer
+
+- `bridge.py`: wire-protokollet (state 72 byte ut, 4x float duty in) och
+  lockstep. Inga Isaac-beroenden.
+- `launch_hover_env.py`: Isaac Lab-scenen med ARL-Robot-1.
+- `fake_sim.py`: minimal ersättare för att testa protokoll och lockstep
+  mot FC:n. Den är verifierad end-to-end (1 motorpaket per fysiksteg, och
+  höjden FC:n ser stämmer med sim:ens).
+
+**Status: verifierad headless mot FC:n (2026-10-01).** Med varm cache
+startar den på ca 6 s och tar ca 2,7 GB RAM och 2,4 GB VRAM. Första
+körningen laddar ner NTNU ARL-Robot-1-modellen från NVIDIAs publika
+cloud-Nucleus, så internet krävs då.
+
+```sh
+~/ISAC/.venv/bin/python3 sim/launch_hover_env.py --headless --max-steps 500  # utan fönster
+~/ISAC/.venv/bin/python3 sim/launch_hover_env.py                             # med fönster
+```
+
+`simulation_app.close()` hänger i `close_stage()` (100 % CPU, Isaac Sim 5.1),
+så skriptet avslutar med `skip_cleanup=True`.
 
 ## Vad den gör
 
@@ -20,15 +42,34 @@ publika cloud-Nucleus, så internet krävs då.
   Bitcraze Crazyflien eftersom Isaac Labs eget Crazyflie-exempel bara
   applicerar redan hopräknad total thrust+moment, inte fyra separata
   rotor-kommandon.
-- Startar en icke-blockerande UDP-brygga (`SimBridge`): tar emot
-  motor-duty (4x float, 0..1) på port 5602, skickar ground-truth state
-  (roll/pitch/yaw/altitud/tid) till port 5601, varje fysik-steg (100 Hz).
-- Protokollet är dokumenterat i filens header-kommentar och motsvarar
-  `MotorOutput`/`StateEstimate` i `../fc/src/main.cpp`.
+- Startar UDP-bryggan (`bridge.SimBridge`): tar emot motor-duty
+  (4x float, 0..1) på port 5602 och skickar IMU-data plus ground truth
+  (kvaternion, gyro, accel, position, hastighet, tid) till port 5601 varje
+  fysiksteg (100 Hz). När FC:n har svarat körs sim:en i lockstep, alltså
+  ett steg per motorpaket.
+
+## Rotorlayout (ARL-Robot-1)
+
+Motorindex i duty-paketet följer `thruster_names`: `back_left_prop`,
+`back_right_prop`, `front_left_prop`, `front_right_prop`. Skriptet
+skriver ut ordningen vid start, så kontrollera den. Om man läser
+`allocation_matrix` baklänges (rad 3 = τx = y·F, rad 4 = τy = −x·F,
+rad 5 = yaw) får man den här layouten i kroppsramen:
+
+| idx | namn        | x [m]  | y [m]  | yaw-moment |
+|-----|-------------|--------|--------|------------|
+| 0   | back_left   | +0.13  | −0.13  | −0.07·F    |
+| 1   | back_right  | −0.13  | −0.13  | +0.07·F    |
+| 2   | front_left  | −0.13  | +0.13  | −0.07·F    |
+| 3   | front_right | +0.13  | +0.13  | +0.07·F    |
+
+Namnen stämmer alltså inte med en FLU-kroppsram (x fram, y vänster).
+FC:ns mixer ska byggas från matrisen, inte från namnen.
 
 ## Vad som INTE är gjort än
 
-`../fc/src/main.cpp`:s `sensor_thread_fn`/`mixer_thread_fn` pratar inte
-med den här bryggan än — de är fortfarande TODO-stubbar (skickar/loggar
-bara nollor). Att koppla ihop dem är nästa steg. Se `../PROJECT_GOALS.md`
-fas 1.
+- Rotorlayouten ovan är bara läst ur matrisen. Den är inte verifierad
+  dynamiskt, till exempel genom att ge en motor i taget thrust och se åt
+  vilket håll drönaren tippar.
+- FC:ns control är en stub (noll thrust) och mixern fördelar bara total
+  thrust lika. Se `../fc/README.md`.
