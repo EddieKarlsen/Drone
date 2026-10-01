@@ -7,6 +7,7 @@ target_include_directories(app PRIVATE include)
 
 target_sources(app PRIVATE
   src/main.cpp
+  src/mixer.cpp
 )
 
 target_sources_ifdef(CONFIG_DRONE_SIM_IMU app PRIVATE drivers/sim_imu.c)

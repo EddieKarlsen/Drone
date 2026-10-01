@@ -3,8 +3,8 @@
 Fas 1-skelett: fyra trådar (sensor → estimator → control → mixer)
 kopplade via `k_msgq`. Sensor- och mixer-trådarna pratar med sim:en via
 två "fake drivers" bakom Zephyrs sensor- och PWM-API:er. Estimatorn
-skickar ground truth vidare, och control är fortfarande en stub (noll
-thrust). Verifierad byggbar/körbar under `native_sim/native/64` och
+skickar ground truth vidare, och mixern är klar och verifierad i Isaac.
+Control är fortfarande en stub (noll thrust, motorerna går på tomgång). Verifierad byggbar/körbar under `native_sim/native/64` och
 end-to-end i lockstep mot både `../sim/fake_sim.py` och Isaac Lab
 (`../sim/launch_hover_env.py --headless`).
 
@@ -60,6 +60,13 @@ multilib och är verifierad fungerande.
   via `k_msgq`. Sensor-tråden väcks av IMU:ns `SENSOR_TRIG_DATA_READY`,
   så hela pipelinen går i takt med sim:ens fysiksteg. Koden pratar bara
   med alias `imu0` och `zephyr,user`-`pwms` i devicetree.
+- `src/airframe.hpp`: rotorgeometri, massa, tröghet och thrust→duty
+  (ESC-modellen) för ARL-Robot-1. Det är bara den här filen som ändras för
+  en annan drönare.
+- `src/mixer.hpp/.cpp`: kraft/moment → thrust per rotor, som pseudoinversen
+  av effektivitetsmatrisen. Om något mättas behålls momentet (attityden)
+  och total thrust offras. Mixern är ren C++ utan Zephyr-beroenden.
+- `tests/mixer/`: ztest-enhetstester för mixern.
 - `drivers/sim_imu.c` (`drone,sim-imu`): tar emot sim-state över UDP.
   Ger accel/gyro/attityd via standardkanaler och ground truth via extra
   kanaler i `include/drone/sim_imu.h`.
@@ -70,10 +77,34 @@ multilib och är verifierad fungerande.
   mot en riktig board-overlay, och applikationskoden rörs inte.
 - `dts/bindings/`, `Kconfig`: bindings och Kconfig för drivrutinerna.
 
+## Tester
+
+Mixerns enhetstester (ztest, körs som native_sim-binär):
+
+```sh
+west build -b native_sim/native/64 ~/repos/Drone/fc/tests/mixer -d /tmp/drone_mixer_test --pristine
+/tmp/drone_mixer_test/mixer/zephyr/zephyr.exe
+```
+
+Motortest mot Isaac verifierar att mixern, rotorlayouten och tecknen
+stämmer i hela kedjan. FC:n ger korta pulser av roll-, pitch- och
+yaw-moment och sedan thrust, och loggar ändringen i gyro och vz:
+
+```sh
+west build -b native_sim/native/64 ~/repos/Drone/fc -d /tmp/drone_fc_mt --pristine -- -DEXTRA_CONF_FILE=mixer_test.conf
+/tmp/drone_fc_mt/fc/zephyr/zephyr.exe
+~/ISAC/.venv/bin/python3 ~/repos/Drone/sim/launch_hover_env.py --headless --zero-g --spawn-height 1.0 --max-steps 1100
+```
+
+Förväntat: `roll+`, `pitch+` och `yaw+` ger ungefär +1000 mrad/s på
+respektive gyroaxel och nära 0 på de andra. Verifierat 2026-10-01:
++1003, +985 respektive +953 mrad/s. Det stämmer med τ·t/I ≈ 0,1 Nm ·
+~0,13 s / 0,013 kg·m², där t är kortare än pulsen på grund av motorernas
+fördröjning. Thrust-steget ger positiv vz, men storleken går inte att lita
+på eftersom drönaren har roterat av de tidigare pulserna.
+
 ## Nästa steg (fas 1)
 
-1. Mixer: riktig X-mixer härledd från ARL-robotens `allocation_matrix`
-   (se `../sim/README.md`).
-2. Control: kaskad-PID (rate → attityd → höjd) mot en hover-setpoint, med
+1. Control: kaskad-PID (rate → attityd → höjd) mot en hover-setpoint, med
    dt från `state.timestamp_us` (sim-tid).
-3. Estimator: komplementärfilter på accel/gyro, som ersätter ground truth.
+2. Estimator: komplementärfilter på accel/gyro, som ersätter ground truth.

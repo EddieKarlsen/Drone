@@ -31,6 +31,9 @@ cloud-Nucleus, så internet krävs då.
 ~/ISAC/.venv/bin/python3 sim/launch_hover_env.py                             # med fönster
 ```
 
+Övriga flaggor: `--spawn-height <m>` (default 0,3) och `--zero-g`
+(gravitationen avstängd, används av FC:ns motortest).
+
 `simulation_app.close()` hänger i `close_stage()` (100 % CPU, Isaac Sim 5.1),
 så skriptet avslutar med `skip_cleanup=True`.
 
@@ -64,12 +67,16 @@ rad 5 = yaw) får man den här layouten i kroppsramen:
 | 3   | front_right | +0.13  | +0.13  | +0.07·F    |
 
 Namnen stämmer alltså inte med en FLU-kroppsram (x fram, y vänster).
-FC:ns mixer ska byggas från matrisen, inte från namnen.
+FC:ns mixer (`../fc/src/airframe.hpp`) bygger därför på matrisen, inte på
+namnen. Isaac applicerar `allocation_matrix @ thrust` som kraft och moment
+i kroppsramen vid tyngdpunkten, så matrisen *är* dynamiken.
+
+Layouten och tecknen är verifierade dynamiskt med FC:ns motortest
+(`--zero-g`, se `../fc/README.md`, "Tester").
+
+Fysikaliska data som skriptet skriver ut vid start: massa 1,240 kg och
+tröghet för rot-länken (diagonal) ≈ 0,013 / 0,014 / 0,013 kg·m².
 
 ## Vad som INTE är gjort än
 
-- Rotorlayouten ovan är bara läst ur matrisen. Den är inte verifierad
-  dynamiskt, till exempel genom att ge en motor i taget thrust och se åt
-  vilket håll drönaren tippar.
-- FC:ns control är en stub (noll thrust) och mixern fördelar bara total
-  thrust lika. Se `../fc/README.md`.
+- FC:ns control är en stub (noll thrust). Se `../fc/README.md`.

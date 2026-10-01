@@ -8,11 +8,14 @@
 
 #include <drone/sim_imu.h>
 
+#include "airframe.hpp"
+#include "mixer.hpp"
+
 LOG_MODULE_REGISTER(drone_fc, LOG_LEVEL_INF);
 
 namespace {
 
-constexpr int kNumMotors = 4;
+constexpr int kNumMotors = airframe::kNumRotors;
 constexpr uint32_t kSensorTimeoutMs = 1000;  // logga om sim:en tystnar
 constexpr int64_t kLogPeriodUs = 1000000;    // statuslogg 1 Hz (sim-tid)
 
@@ -51,19 +54,18 @@ struct StateEstimate {
     int64_t timestamp_us;
 };
 
-struct Setpoint {
-    float attitude_rad[3];
-    float thrust;  // 0..1
+// Control -> mixer: önskad kraft/moment i kroppsramen.
+struct ControlOutput {
+    mixer::Wrench wrench;
     int64_t timestamp_us;
 };
 
-struct MotorOutput {
-    float duty[kNumMotors];  // 0..1 per motor
-};
+const mixer::Mixer<kNumMotors> motor_mixer(airframe::kRotors, airframe::kThrustMinN,
+                                           airframe::kThrustMaxN);
 
 K_MSGQ_DEFINE(sensor_msgq, sizeof(SensorFrame), 4, alignof(SensorFrame));
 K_MSGQ_DEFINE(state_msgq, sizeof(StateEstimate), 4, alignof(StateEstimate));
-K_MSGQ_DEFINE(setpoint_msgq, sizeof(Setpoint), 4, alignof(Setpoint));
+K_MSGQ_DEFINE(control_msgq, sizeof(ControlOutput), 4, alignof(ControlOutput));
 
 K_SEM_DEFINE(imu_drdy_sem, 0, 1);
 
@@ -149,6 +151,72 @@ void estimator_thread_fn(void *, void *, void *)
     }
 }
 
+// Motortest (CONFIG_DRONE_MIXER_TEST): korta pulser av moment kring x, y, z
+// och sedan thrust, för att verifiera mixer, rotorlayout och tecken mot
+// sim:en. Kör sim:en i viktlöshet (--zero-g) så att marken inte stör.
+// Förväntat: roll+/pitch+/yaw+ ger positiv ändring av gyro x/y/z, och
+// thrust ger positiv vz.
+mixer::Wrench mixer_test_wrench(const StateEstimate &state)
+{
+    struct Phase {
+        const char *name;
+        mixer::Wrench pulse;
+    };
+    static const Phase phases[] = {
+        {"roll+", {0.0f, {0.1f, 0.0f, 0.0f}}},
+        {"pitch+", {0.0f, {0.0f, 0.1f, 0.0f}}},
+        {"yaw+", {0.0f, {0.0f, 0.0f, 0.1f}}},
+        {"thrust", {4.0f, {0.0f, 0.0f, 0.0f}}},
+    };
+    constexpr int64_t kStartUs = 1000000;   // låt sim:en sätta sig först
+    constexpr int64_t kPhaseUs = 2000000;
+    constexpr int64_t kPulseUs = 200000;
+    static int64_t t0_us = -1;
+    static float rate_before[3];
+    static float vz_before;
+    static int logged = -1;
+
+    if (t0_us < 0) {
+        t0_us = state.timestamp_us;
+        LOG_INF("motortest: start om %lld ms", kStartUs / 1000);
+    }
+    const int64_t t = state.timestamp_us - t0_us - kStartUs;
+    const int idx = t < 0 ? -1 : int(t / kPhaseUs);
+    if (idx < 0 || idx >= int(ARRAY_SIZE(phases))) {
+        if (idx == int(ARRAY_SIZE(phases)) && logged < idx) {
+            logged = idx;
+            LOG_INF("motortest: klart");
+        }
+        return {};
+    }
+    const Phase &ph = phases[idx];
+    const int64_t t_in = t - int64_t(idx) * kPhaseUs;
+
+    if (t_in < kPulseUs && logged < idx * 2) {
+        logged = idx * 2;
+        for (int a = 0; a < 3; a++) {
+            rate_before[a] = state.rate_rad_s[a];
+        }
+        vz_before = state.climb_rate_m_s;
+        float f[kNumMotors];
+        motor_mixer.mix(ph.pulse, f);
+        LOG_INF("motortest %s: thrust per motor [%d %d %d %d] mN", ph.name, int(f[0] * 1000),
+                int(f[1] * 1000), int(f[2] * 1000), int(f[3] * 1000));
+    }
+    if (t_in < kPulseUs) {
+        return ph.pulse;
+    }
+    if (logged < idx * 2 + 1) {
+        logged = idx * 2 + 1;
+        LOG_INF("motortest %s: Δgyro=[%d %d %d] mrad/s Δvz=%d mm/s", ph.name,
+                int((state.rate_rad_s[0] - rate_before[0]) * 1000),
+                int((state.rate_rad_s[1] - rate_before[1]) * 1000),
+                int((state.rate_rad_s[2] - rate_before[2]) * 1000),
+                int((state.climb_rate_m_s - vz_before) * 1000));
+    }
+    return {};
+}
+
 // TODO(fas 1): kaskad-PID (rate -> attityd -> höjd) mot mål-hover-höjd.
 // Använd state.timestamp_us (sim-tid) för dt, inte k_uptime — sim och FC
 // går i lockstep men inte nödvändigtvis i realtid.
@@ -165,18 +233,23 @@ void control_thread_fn(void *, void *, void *)
                         (int)(state.attitude_rad[1] * 1000), (int)(state.attitude_rad[2] * 1000),
                         (int)(state.altitude_m * 1000), (int)(state.climb_rate_m_s * 1000));
             }
-            Setpoint sp{};
-            sp.timestamp_us = state.timestamp_us;
-            k_msgq_put(&setpoint_msgq, &sp, K_NO_WAIT);
+            ControlOutput out{};
+            out.timestamp_us = state.timestamp_us;
+            if (IS_ENABLED(CONFIG_DRONE_MIXER_TEST)) {
+                out.wrench = mixer_test_wrench(state);
+            }
+            k_msgq_put(&control_msgq, &out, K_NO_WAIT);
         }
     }
 }
 
-// TODO(fas 1): riktig mixer-matris (roll/pitch/yaw-moment). Motorlayouten
-// ska härledas från ARL-robotens allocation_matrix, se ../sim/README.md.
-// Just nu fördelas bara total thrust lika på alla motorer.
+// Kraft/moment -> thrust per rotor (mixer.hpp) -> duty (airframe.hpp) -> PWM.
 void mixer_thread_fn(void *, void *, void *)
 {
+    if (!motor_mixer.valid()) {
+        LOG_ERR("airframe-geometrin går inte att invertera");
+        return;
+    }
     for (const auto &m : motors) {
         if (!pwm_is_ready_dt(&m)) {
             LOG_ERR("motor-PWM %s inte redo", m.dev->name);
@@ -184,16 +257,14 @@ void mixer_thread_fn(void *, void *, void *)
         }
     }
 
-    Setpoint sp;
+    ControlOutput in;
     while (true) {
-        if (k_msgq_get(&setpoint_msgq, &sp, K_FOREVER) == 0) {
-            MotorOutput out{};
-            for (float &d : out.duty) {
-                d = sp.thrust;
-            }
+        if (k_msgq_get(&control_msgq, &in, K_FOREVER) == 0) {
+            float thrust_n[kNumMotors];
+            motor_mixer.mix(in.wrench, thrust_n);
             // Skrivs i ordning 0..3: sim-PWM:en skickar paketet på sista kanalen.
             for (int i = 0; i < kNumMotors; i++) {
-                const float duty = fminf(fmaxf(out.duty[i], 0.0f), 1.0f);
+                const float duty = fminf(fmaxf(airframe::thrust_to_duty(thrust_n[i]), 0.0f), 1.0f);
                 pwm_set_pulse_dt(&motors[i], uint32_t(duty * float(motors[i].period)));
             }
         }

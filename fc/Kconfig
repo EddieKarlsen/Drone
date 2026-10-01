@@ -27,6 +27,13 @@ config DRONE_SIM_PWM
 	depends on DT_HAS_DRONE_SIM_PWM_ENABLED
 	depends on PWM && NET_SOCKETS
 
+config DRONE_MIXER_TEST
+	bool "Motortest: momentpulser för att verifiera mixer och rotorlayout"
+	help
+	  Control-tråden ersätts av en fast sekvens med korta moment- och
+	  thrust-pulser, och resultatet loggas. Kör sim:en i viktlöshet
+	  (launch_hover_env.py --zero-g). Aktiveras med mixer_test.conf.
+
 endmenu
 
 source "Kconfig.zephyr"

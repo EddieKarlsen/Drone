@@ -38,6 +38,10 @@ parser.add_argument(
 parser.add_argument(
     "--lockstep-timeout", type=float, default=0.5, help="Sekunder att vänta på FC:ns svar per fysiksteg"
 )
+parser.add_argument("--spawn-height", type=float, default=0.3, help="Starthöjd i meter")
+parser.add_argument(
+    "--zero-g", action="store_true", help="Stäng av gravitationen (för FC:ns motortest, CONFIG_DRONE_MIXER_TEST)"
+)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 
@@ -57,7 +61,7 @@ from isaaclab_contrib.assets import Multirotor  # noqa: E402
 
 device = "cuda:0" if torch.cuda.is_available() else "cpu"
 
-sim_cfg = sim_utils.SimulationCfg(dt=1 / 100, device=device)
+sim_cfg = sim_utils.SimulationCfg(dt=1 / 100, device=device, gravity=(0.0, 0.0, 0.0) if args.zero_g else (0.0, 0.0, -9.81))
 sim = sim_utils.SimulationContext(sim_cfg)
 sim.set_camera_view(eye=(2.5, 2.5, 2.0), target=(0.0, 0.0, 0.3))
 
@@ -67,9 +71,9 @@ ground_cfg.func("/World/ground", ground_cfg)
 light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
 light_cfg.func("/World/Light", light_cfg)
 
-# Spawna 0.3 m över marken istället för cfg-defaulten (0,0,0) för att inte
-# starta interpenetrerad med marken.
-init_state = ARL_ROBOT_1_CFG.init_state.replace(pos=(0.0, 0.0, 0.3))
+# Spawna över marken (default 0.3 m) istället för cfg-defaulten (0,0,0) för
+# att inte starta interpenetrerad med marken.
+init_state = ARL_ROBOT_1_CFG.init_state.replace(pos=(0.0, 0.0, args.spawn_height))
 # ThrusterCfg.dt är MISSING som default -- måste matcha fysik-dt:t explicit,
 # annars klagar configclass-valideringen vid spawn.
 thruster_cfg = ARL_ROBOT_1_CFG.actuators["thrusters"].replace(dt=sim_cfg.dt)
@@ -85,6 +89,15 @@ bridge = SimBridge(cmd_port=args.cmd_port, state_port=args.state_port)
 lockstep = Lockstep(bridge, args.lockstep_timeout)
 # Motor-index i FC:ns duty-paket = index i den här listan.
 print(f"[bridge] thruster-ordning: {robot.thruster_names}", flush=True)
+# Massa och tröghet behövs för att dimensionera PID:en (hover-thrust = m·g).
+# (Multirotor byter ut data-containern och tappar default_mass, så läs från PhysX.)
+mass_kg = robot.root_physx_view.get_masses()[0].sum().item()
+inertia_diag = robot.root_physx_view.get_inertias()[0, 0].view(3, 3).diagonal().tolist()
+print(
+    f"[sim] massa={mass_kg:.3f} kg (alla länkar), tröghet rot-länk diag={[round(i, 5) for i in inertia_diag]} kg·m²,"
+    f" gravitation={'AV' if args.zero_g else 'på'}",
+    flush=True,
+)
 
 gravity_w = torch.tensor(sim_cfg.gravity, device=device).unsqueeze(0)
 sim_time_us = 0
