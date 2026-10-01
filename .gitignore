@@ -1,0 +1,21 @@
+# Zephyr / west build output
+build/
+*.elf
+*.exe
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Isaac Sim / Omniverse caches (kept outside repo already, but just in case)
+*.usd.cache
+kit_cache/
+
+# Editors
+.vscode/
+.idea/
+
+# custom filer
+PROJECT_GOALS.md
+launch_hover_env.py
