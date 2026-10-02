@@ -7,24 +7,27 @@ Ren Python (ingen GPU, inget Isaac) -- startar på en sekund:
 Fysiken är medvetet minimal: en punktmassa som bara rör sig vertikalt,
 attityden är alltid identitet och marken ligger på z = 0. Thrust per
 motor mappas som i launch_hover_env.py (linjärt över ARL-robotens
-thrust_range). Massan är en gissning, inte ARL-robotens riktiga -- det
-här är till för att verifiera protokoll och lockstep, inte för att tuna
-regulatorer.
+thrust_range), och motorerna har samma fördröjning som i Isaac (första
+ordningen på varvtalet, √thrust). Massan är ARL-robotens. Det räcker för
+att flyga höjdloopen och uppdraget, men inte för att tuna attityd.
 """
 
 import argparse
+import math
 import time
 
 from bridge import DEFAULT_CMD_PORT, DEFAULT_STATE_PORT, Lockstep, SimBridge
 
 GRAVITY = 9.81
 THRUST_MIN_N, THRUST_MAX_N = 0.1, 10.0  # ARL_ROBOT_1_THRUSTER.thrust_range
+TAU_UP_S, TAU_DOWN_S = 0.065, 0.005      # tau_inc_range (mitten), tau_dec_range
+MOTOR_SUBSTEPS = 10
 
 parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 parser.add_argument("--cmd-port", type=int, default=DEFAULT_CMD_PORT)
 parser.add_argument("--state-port", type=int, default=DEFAULT_STATE_PORT)
 parser.add_argument("--dt", type=float, default=0.01, help="fysiksteg i sekunder (100 Hz som Isaac-scenen)")
-parser.add_argument("--mass", type=float, default=1.0, help="kg (gissning)")
+parser.add_argument("--mass", type=float, default=1.24, help="kg (ARL-Robot-1)")
 parser.add_argument("--duration", type=float, default=0.0, help="sim-sekunder att köra (0 = för evigt)")
 parser.add_argument("--lockstep-timeout", type=float, default=0.5, help="sekunder att vänta på FC per steg")
 parser.add_argument("--no-wait-for-fc", action="store_true", help="börja stega direkt, utan att vänta in FC:n")
@@ -35,6 +38,7 @@ bridge = SimBridge(cmd_port=args.cmd_port, state_port=args.state_port)
 lockstep = Lockstep(bridge, args.lockstep_timeout)
 
 z = vz = 0.0
+motor_thrust = [THRUST_MIN_N] * 4
 sim_time_us = 0
 dt_us = int(round(args.dt * 1e6))
 step = 0
@@ -58,14 +62,21 @@ if not args.no_wait_for_fc:
 
 while not args.duration or sim_time_us < args.duration * 1e6:
     duty = [min(max(d, 0.0), 1.0) for d in bridge.latest_motor_duty()]
-    thrust = sum(THRUST_MIN_N + d * (THRUST_MAX_N - THRUST_MIN_N) for d in duty)
+    target = [THRUST_MIN_N + d * (THRUST_MAX_N - THRUST_MIN_N) for d in duty]
 
-    az = thrust / args.mass - GRAVITY
-    vz += az * args.dt
-    z += vz * args.dt
-    if z <= 0.0:  # marken
-        z, vz = 0.0, max(vz, 0.0)
-        az = max(az, 0.0)
+    h = args.dt / MOTOR_SUBSTEPS
+    for _ in range(MOTOR_SUBSTEPS):
+        for i in range(4):
+            tau = TAU_UP_S if target[i] > motor_thrust[i] else TAU_DOWN_S
+            rpm = math.sqrt(motor_thrust[i])
+            rpm += (math.sqrt(target[i]) - rpm) * h / tau
+            motor_thrust[i] = rpm * rpm
+        az = sum(motor_thrust) / args.mass - GRAVITY
+        vz += az * h
+        z += vz * h
+        if z <= 0.0:  # marken
+            z, vz = 0.0, max(vz, 0.0)
+            az = max(az, 0.0)
     sim_time_us += dt_us
     step += 1
 

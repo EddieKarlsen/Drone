@@ -125,7 +125,7 @@ def test_fc_logs_state(fc, sim):
     for _ in range(150):
         sim.step(pos=(0.0, 0.0, 1.25), vel=(0.0, 0.0, -0.5))
     log = fc.log()
-    assert re.search(r"alt=1250 mm vz=-500 mm/s", log), log
+    assert re.search(r"alt=1250/-?\d+ mm vz=-500 mm/s", log), log
 
 
 def test_wrong_size_packet_is_ignored(fc, sim):
@@ -257,8 +257,31 @@ def test_failsafe_on_invalid_data_in_flight(fc, sim):
     assert "läge TAKEOFF -> FAILSAFE (glapp i sensordata)" in log, log
 
 
+# Attityden skattas från IMU:n, så accelerometern måste visa lutningen
+# (gravitationen längs kroppens y vid 90° roll). Filtret behöver lite tid
+# att följa med eftersom inget gyro visar rotationen.
 def test_failsafe_on_tilt(fc, sim):
     fly_until_takeoff(fc, sim)
-    for _ in range(30):  # 0,3 s upp och ner
-        assert_valid_duty(sim.step(quat=ROLL_90))
+    for _ in range(150):  # 1,5 s på sidan
+        assert_valid_duty(sim.step(quat=ROLL_90, accel=(0.0, 9.81, 0.0)))
     assert "läge TAKEOFF -> FAILSAFE (lutning)" in fc.log()
+
+
+# Hela fas 1-uppdraget, med FC:ns riktiga regulatorer mot fake_sim.py
+# (vertikal punktmassa med ARL-robotens massa och motorfördröjning).
+def test_mission_flies_against_fake_sim(fc):
+    out = subprocess.run([sys.executable, str(SIM_DIR / "fake_sim.py"), "--duration", "17"],
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    log = fc.log()
+    modes = re.findall(r"läge (\w+) -> (\w+)", log)
+    assert modes == [("DISARMED", "IDLE"), ("IDLE", "TAKEOFF"), ("TAKEOFF", "HOVER"),
+                     ("HOVER", "LAND"), ("LAND", "DISARMED")], modes
+
+    # Höjden i hover (statusloggen 1 Hz: alt=<mätt>/<börvärde> mm), från 1 s
+    # efter att HOVER nåtts.
+    hover = [(int(a), int(sp)) for a, sp in re.findall(r"HOVER rpy=\S+ \S+ \S+ mrad alt=(-?\d+)/(-?\d+) mm", log)]
+    assert len(hover) >= 3, log
+    for alt, sp in hover[1:]:
+        assert abs(alt - sp) < 50, hover
+    assert sp == 1000

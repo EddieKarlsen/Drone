@@ -17,7 +17,10 @@ python3 sim/fake_sim.py --duration 5
 - `bridge.py`: wire-protokollet (state 72 byte ut, 4x float duty in) och
   lockstep. Inga Isaac-beroenden.
 - `launch_hover_env.py`: Isaac Lab-scenen med ARL-Robot-1.
-- `fake_sim.py`: minimal ersättare för att testa protokoll och lockstep
+- `fake_sim.py`: vertikal punktmassa med ARL-robotens massa och Isaacs
+  motorfördröjning. Räcker för att flyga höjdloopen och uppdraget
+  (används av integrationstestet), men inte för attityd. Från början en
+  minimal ersättare för att testa protokoll och lockstep
   mot FC:n. Den är verifierad end-to-end (1 motorpaket per fysiksteg, och
   höjden FC:n ser stämmer med sim:ens).
 
@@ -67,6 +70,13 @@ så skriptet avslutar med `skip_cleanup=True`.
   (kvaternion, gyro, accel, position, hastighet, tid) till port 5601 varje
   fysiksteg (100 Hz). När FC:n har svarat körs sim:en i lockstep, alltså
   ett steg per motorpaket.
+- Gyro och hastighet räknas från poseändringen mellan två steg, inte från
+  PhysX hastighetstillstånd. När drönaren står på marken rapporterar
+  PhysX restvärden från kontaktlösaren (ca 34/14/−18 mrad/s och vz 23
+  mm/s) fast posen är helt konstant, vilket fick FC:ns attitydfilter att
+  skatta en falsk gyrobias och yaw att driva. Poseskillnaden ger 0 i vila
+  och samma värden i luften, med 5 ms fördröjning. Accelerometern tas
+  fortfarande från PhysX (stämmer i vila: (0, 0, 9,81)).
 
 ## Rotorlayout (ARL-Robot-1)
 
@@ -96,4 +106,5 @@ tröghet för rot-länken (diagonal) ≈ 0,013 / 0,014 / 0,013 kg·m².
 
 ## Vad som INTE är gjort än
 
-- FC:ns control är en stub (noll thrust). Se `../fc/README.md`.
+- Ingen positionsreglering: FC:n håller hastigheten i x/y nära 0 men
+  inte positionen, så drönaren kan glida lite under transienter.

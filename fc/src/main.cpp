@@ -11,7 +11,10 @@
 
 #include "airframe.hpp"
 #include "commander.hpp"
+#include "estimator.hpp"
+#include "flight_control.hpp"
 #include "mixer.hpp"
+#include "state.hpp"
 
 LOG_MODULE_REGISTER(drone_fc, LOG_LEVEL_INF);
 
@@ -46,14 +49,6 @@ struct GroundTruth {
 struct SensorFrame {
     ImuSample imu;
     GroundTruth truth;
-};
-
-struct StateEstimate {
-    float attitude_rad[3];  // roll, pitch, yaw
-    float rate_rad_s[3];    // roll-, pitch-, yaw-rate (kroppsram)
-    float altitude_m;
-    float climb_rate_m_s;
-    int64_t timestamp_us;
 };
 
 // Control -> mixer: önskad kraft/moment i kroppsramen.
@@ -140,30 +135,60 @@ void sensor_thread_fn(void *, void *, void *)
     }
 }
 
-// Kvaternion (x, y, z, w) -> roll/pitch/yaw (ZYX-Euler).
-void quat_to_euler(const float q[4], float rpy[3])
-{
-    const float x = q[0], y = q[1], z = q[2], w = q[3];
-    rpy[0] = atan2f(2.0f * (w * x + y * z), 1.0f - 2.0f * (x * x + y * y));
-    const float sinp = 2.0f * (w * y - z * x);
-    rpy[1] = fabsf(sinp) >= 1.0f ? copysignf(float(M_PI) / 2.0f, sinp) : asinf(sinp);
-    rpy[2] = atan2f(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
-}
+estimator::AttitudeFilter attitude_filter{estimator::Config{}};
 
-// TODO(fas 1): komplementärfilter på imu.accel/imu.gyro. Använder just nu
-// ground truth för attityd/höjd för att isolera kontrollproblemet.
+// Attityd och rates från komplementärfiltret på gyro och accelerometer
+// (estimator.hpp). Höjd och hastighet tas fortfarande från sim:ens ground
+// truth (på hårdvara: barometer, GPS/optiskt flöde). Med
+// CONFIG_DRONE_ATTITUDE_GROUND_TRUTH används facit även för attityden.
 void estimator_thread_fn(void *, void *, void *)
 {
     SensorFrame frame;
+    int64_t last_us = 0;
+    int64_t last_log_us = -kLogPeriodUs;
+    float max_err_rad = 0.0f;
     while (true) {
         if (k_msgq_get(&sensor_msgq, &frame, K_FOREVER) == 0) {
+            const float dt_s =
+                attitude_filter.initialized() ? float(frame.imu.timestamp_us - last_us) * 1e-6f : 0.0f;
+            last_us = frame.imu.timestamp_us;
+            attitude_filter.update(frame.imu.accel, frame.imu.gyro, dt_s);
+
+            float truth_rpy[3];
+            quat_to_euler(frame.truth.quat, truth_rpy);
             StateEstimate state{};
-            quat_to_euler(frame.truth.quat, state.attitude_rad);
-            for (int i = 0; i < 3; i++) {
-                state.rate_rad_s[i] = frame.imu.gyro[i];
+            if (IS_ENABLED(CONFIG_DRONE_ATTITUDE_GROUND_TRUTH)) {
+                for (int i = 0; i < 3; i++) {
+                    state.attitude_rad[i] = truth_rpy[i];
+                    state.rate_rad_s[i] = frame.imu.gyro[i];
+                }
+            } else {
+                attitude_filter.euler(state.attitude_rad);
+                for (int i = 0; i < 3; i++) {
+                    state.rate_rad_s[i] = attitude_filter.rate()[i];
+                }
             }
+
+            // Skattningsfelet mot facit (bara i sim), största per sekund.
+            float est_rpy[3];
+            attitude_filter.euler(est_rpy);
+            max_err_rad = fmaxf(max_err_rad, fmaxf(fabsf(est_rpy[0] - truth_rpy[0]),
+                                                   fabsf(est_rpy[1] - truth_rpy[1])));
+            if (frame.imu.timestamp_us - last_log_us >= kLogPeriodUs) {
+                last_log_us = frame.imu.timestamp_us;
+                const float *b = attitude_filter.gyro_bias();
+                LOG_INF("attitydfilter: max fel roll/pitch %d mrad, yaw-fel %d mrad, "
+                        "gyrobias [%d %d %d] mrad/s",
+                        log_int(max_err_rad * 1000),
+                        log_int(control::wrap_pi(est_rpy[2] - truth_rpy[2]) * 1000),
+                        log_int(b[0] * 1000), log_int(b[1] * 1000), log_int(b[2] * 1000));
+                max_err_rad = 0.0f;
+            }
+
             state.altitude_m = frame.truth.pos_m[2];
             state.climb_rate_m_s = frame.truth.vel_m_s[2];
+            state.velocity_xy_m_s[0] = frame.truth.vel_m_s[0];
+            state.velocity_xy_m_s[1] = frame.truth.vel_m_s[1];
             state.timestamp_us = frame.imu.timestamp_us;
             k_msgq_put(&state_msgq, &state, K_NO_WAIT);
         }
@@ -238,6 +263,9 @@ mixer::Wrench mixer_test_wrench(const StateEstimate &state)
 
 commander::Commander flight_commander{commander::Config{}};
 commander::Mission mission{commander::Mission::Config{}};
+control::FlightController flight_controller{control::default_config()};
+bool control_was_active = false;
+int64_t last_control_us = 0;
 
 void log_mode_change(commander::Mode from, commander::Mode to)
 {
@@ -269,9 +297,19 @@ ControlOutput run_commander(const StateEstimate &state)
     ControlOutput out{};
     out.timestamp_us = state.timestamp_us;
     out.motors_armed = o.motors_armed;
-    // TODO(fas 1): kaskad-PID (rate -> attityd -> höjd) när o.control_active,
-    // mot o.altitude_setpoint_m. Nollställ regulatorerna när control_active
-    // slår om. Använd state.timestamp_us (sim-tid) för dt, inte k_uptime.
+    if (o.control_active) {
+        // dt från sim-tid: sim och FC går i lockstep men inte i realtid.
+        // Första steget efter att regleringen slagits på har inget dt.
+        float dt_s = 0.0f;
+        if (!control_was_active) {
+            flight_controller.reset(state.attitude_rad[2]);
+        } else {
+            dt_s = float(state.timestamp_us - last_control_us) * 1e-6f;
+        }
+        last_control_us = state.timestamp_us;
+        out.wrench = flight_controller.update(state, o.altitude_setpoint_m, dt_s);
+    }
+    control_was_active = o.control_active;
     return out;
 }
 
@@ -296,11 +334,15 @@ void control_thread_fn(void *, void *, void *)
         }
         if (state.timestamp_us - last_log_us >= kLogPeriodUs) {
             last_log_us = state.timestamp_us;
-            LOG_INF("t=%lld ms %s rpy=[%d %d %d] mrad alt=%d mm vz=%d mm/s",
-                    state.timestamp_us / 1000, commander::mode_name(flight_commander.mode()),
+            const commander::Output o = flight_commander.output();
+            LOG_INF("t=%lld ms %s rpy=[%d %d %d] mrad alt=%d/%d mm vz=%d mm/s vxy=[%d %d] mm/s "
+                    "thrust=%d mN",
+                    state.timestamp_us / 1000, commander::mode_name(o.mode),
                     log_int(state.attitude_rad[0] * 1000), log_int(state.attitude_rad[1] * 1000),
                     log_int(state.attitude_rad[2] * 1000), log_int(state.altitude_m * 1000),
-                    log_int(state.climb_rate_m_s * 1000));
+                    log_int(o.altitude_setpoint_m * 1000), log_int(state.climb_rate_m_s * 1000),
+                    log_int(state.velocity_xy_m_s[0] * 1000), log_int(state.velocity_xy_m_s[1] * 1000),
+                    o.control_active ? log_int(flight_controller.thrust_n() * 1000) : 0);
         }
 
         ControlOutput out{};
@@ -357,8 +399,14 @@ void mixer_thread_fn(void *, void *, void *)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wold-style-cast"
 K_THREAD_DEFINE(sensor_tid, 2048, sensor_thread_fn, NULL, NULL, NULL, 5, 0, 0);
-K_THREAD_DEFINE(estimator_tid, 1024, estimator_thread_fn, NULL, NULL, NULL, 5, 0, 0);
-K_THREAD_DEFINE(control_tid, 1024, control_thread_fn, NULL, NULL, NULL, 5, 0, 0);
+// Estimatorn loggar skattningsfelet en gång per sekund (samma skäl som
+// control nedan).
+K_THREAD_DEFINE(estimator_tid, 2048, estimator_thread_fn, NULL, NULL, NULL, 5, 0, 0);
+// Control: regulatorkedjan är ca 500 byte (-fstack-usage), och
+// LOG_MODE_IMMEDIATE formaterar loggraderna i den här tråden (240+ byte
+// till). 1024 blir för snålt på riktig hårdvara. På native_sim går det inte
+// att mäta: trådarna kör på värdens pthread-stackar.
+K_THREAD_DEFINE(control_tid, 2048, control_thread_fn, NULL, NULL, NULL, 5, 0, 0);
 K_THREAD_DEFINE(mixer_tid, 1024, mixer_thread_fn, NULL, NULL, NULL, 5, 0, 0);
 #pragma GCC diagnostic pop
 

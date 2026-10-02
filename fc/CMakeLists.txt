@@ -10,8 +10,11 @@ target_include_directories(app PRIVATE include)
 
 target_sources(app PRIVATE
   src/commander.cpp
+  src/estimator.cpp
+  src/flight_control.cpp
   src/main.cpp
   src/mixer.cpp
+  src/pid.cpp
 )
 
 target_sources_ifdef(CONFIG_DRONE_SIM_IMU app PRIVATE drivers/sim_imu.c)

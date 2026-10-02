@@ -53,7 +53,7 @@ simulation_app = app_launcher.app
 import torch  # noqa: E402
 
 import isaaclab.sim as sim_utils  # noqa: E402
-from isaaclab.utils.math import quat_apply_inverse  # noqa: E402
+from isaaclab.utils.math import axis_angle_from_quat, quat_apply_inverse, quat_conjugate, quat_mul  # noqa: E402
 from isaaclab_assets.robots.arl_robot_1 import ARL_ROBOT_1_CFG  # noqa: E402
 from isaaclab_contrib.assets import Multirotor  # noqa: E402
 
@@ -101,6 +101,8 @@ print(
 
 gravity_w = torch.tensor(sim_cfg.gravity, device=device).unsqueeze(0)
 sim_time_us = 0
+prev_quat_w = None
+prev_pos_w = None
 sim_dt = sim_cfg.dt
 step_count = 0
 
@@ -126,13 +128,27 @@ try:
         # Accelerometer: specifik kraft (a - g) i kroppsramen. Body 0 = rot-länken.
         # Verifierat: ≈ (0, 0, 9.81) i vila.
         accel_b = quat_apply_inverse(quat_w, data.body_lin_acc_w[:, 0] - gravity_w)
+        # Gyro och hastighet från poseändringen sedan förra steget, inte från
+        # PhysX hastighetstillstånd. När drönaren står på marken rapporterar
+        # PhysX restvärden från kontaktlösaren (ca 34/14/-18 mrad/s och vz 23
+        # mm/s) fast posen är helt konstant, vilket en riktig IMU aldrig
+        # skulle mäta. Poseskillnaden ger 0 i vila och samma värden i luften,
+        # med ett halvt stegs fördröjning (5 ms).
+        if prev_quat_w is None:
+            gyro_b, vel_w = data.root_ang_vel_b, data.root_lin_vel_w
+        else:
+            dq_b = quat_mul(quat_conjugate(prev_quat_w), quat_w)  # rotation i kroppsramen
+            gyro_b = axis_angle_from_quat(dq_b) / sim_dt
+            vel_w = (data.root_pos_w - prev_pos_w) / sim_dt
+        prev_quat_w = quat_w.clone()
+        prev_pos_w = data.root_pos_w.clone()
         bridge.send_state(
             sim_time_us,
             quat_xyzw=(*to_list(quat_w[:, 1:]), quat_w[0, 0].item()),
-            gyro_b=to_list(data.root_ang_vel_b),
+            gyro_b=to_list(gyro_b),
             accel_b=to_list(accel_b),
             pos_w=to_list(data.root_pos_w),
-            vel_w=to_list(data.root_lin_vel_w),
+            vel_w=to_list(vel_w),
         )
         # Vänta på FC:ns svar innan nästa fysiksteg (bara om FC:n är ansluten).
         lockstep.wait()

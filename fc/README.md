@@ -4,11 +4,20 @@ Fas 1-skelett: fyra trådar (sensor → estimator → control → mixer)
 kopplade via `k_msgq`. Sensor- och mixer-trådarna pratar med sim:en via
 två "fake drivers" bakom Zephyrs sensor- och PWM-API:er. Estimatorn
 skickar ground truth vidare, och mixern är klar och verifierad i Isaac.
-Commandern (state machine och failsafe) är inkopplad och kör fas
-1-uppdraget, men regulatorerna är fortfarande en stub (noll wrench), så
-drönaren stannar i TAKEOFF på marken. Verifierad byggbar/körbar under `native_sim/native/64` och
-end-to-end i lockstep mot både `../sim/fake_sim.py` och Isaac Lab
-(`../sim/launch_hover_env.py --headless`).
+Commandern (state machine och failsafe) och kaskadregulatorn är
+inkopplade, och fas 1-uppdraget (arm, takeoff till 1 m, hover, land,
+disarm) flyger i Isaac Lab (`../sim/launch_hover_env.py --headless`) och
+mot `../sim/fake_sim.py`.
+
+**Verifierat i Isaac 2026-10-02** (headless, `--max-steps 2200`), med
+attityden från komplementärfiltret: hela uppdraget utan failsafe.
+Höjdfel i hover under 2 mm efter insvängningen, skattningsfel roll/pitch
+0–4 mrad mot facit, horisontell hastighet inom ±36 mm/s och hover-thrust
+12,17 N (= m·g).
+
+Attityden skattas från gyro och accelerometer. Höjd och horisontell
+hastighet kommer fortfarande från sim:ens ground truth (på hårdvara:
+barometer och GPS/optiskt flöde).
 
 ## Bygga och köra
 
@@ -68,6 +77,16 @@ multilib och är verifierad fungerande.
 - `src/mixer.hpp/.cpp`: kraft/moment → thrust per rotor, som pseudoinversen
   av effektivitetsmatrisen. Om något mättas behålls momentet (attityden)
   och total thrust offras. Mixern är ren C++ utan Zephyr-beroenden.
+- `src/flight_control.hpp/.cpp`: kaskaden. Höjd (P → vz, PI → thrust med
+  m·g och lutningskompensation), horisontell hastighet (P → roll/pitch),
+  attityd (P → rate) och rate (PID → moment). Gains i `default_config()`.
+- `src/estimator.hpp/.cpp`: komplementärfilter (Mahony) för attityden,
+  med biasskattning, accel-grind och snabb inriktning vid start.
+  Begränsningarna (yaw utan magnetometer, accelerometern på en multirotor
+  i luften) står i headern. `CONFIG_DRONE_ATTITUDE_GROUND_TRUTH` tar
+  attityden från facit i stället, för felsökning. Estimator-tråden loggar
+  skattningsfelet mot facit en gång per sekund.
+- `src/state.hpp`: `StateEstimate` och `quat_to_euler`.
 - `src/commander.hpp/.cpp`: flyglägen (DISARMED, IDLE, TAKEOFF, HOVER,
   LAND, FAILSAFE), failsafe och fas 1-uppdraget. Diagram och regler står
   överst i headern. Ren C++.
@@ -107,6 +126,12 @@ Undantag som är medvetna: `K_THREAD_DEFINE` i `main.cpp` och
 `CONFIG_STACK_SENTINEL` (stacköverskrivning upptäcks vid kontextbyte) och
 `CONFIG_STACK_CANARIES` (`-fstack-protector`).
 
+Obs: på native_sim kör Zephyr-trådarna på värdens pthread-stackar, så
+stackskydden och Zephyrs thread analyzer (finns inte för `ARCH_POSIX`)
+säger lite där. Stackbudgeten kontrolleras i stället statiskt med
+`-Wstack-usage=512` per funktion. Hela anropskedjor kan mätas med
+`-DEXTRA_CXXFLAGS=-fstack-usage` (`.su`-filerna i build-katalogen).
+
 ## Tester
 
 Enhetstesterna använder ztest och körs med twister som native_sim-binärer,
@@ -120,6 +145,16 @@ fc/scripts/run_tests.sh -s drone.fc.pid  # en svit
 ```
 
 - `tests/mixer/`: mixern (invers, tecken, desaturering).
+- `tests/estimator/`: filtret (initiering, stöt vid start, snabb
+  inriktning, gyro följer rotation, konvergens mot accelerometern,
+  biasskattning och dess gräns, accel-grind, ogiltiga indata).
+- `tests/control/`: kaskaden (tecken, gränser, lutningskompensation,
+  yaw-wrap, reset, NaN). Innehåller också ett closed-loop-test som flyger
+  hela uppdraget genom den riktiga commandern, regulatorn och mixern mot
+  en 6-DOF-modell med Isaacs motorfördröjning och störmoment. Det körs
+  både nominellt och med en avvikande modell (+20 % massa, långsammare
+  motorer, större störning), och båda fallen även med filtret i loopen
+  (modellens IMU med brus och, i det robusta fallet, gyrobias).
 - `tests/commander/`: arm-villkor, takeoff/landning, varje failsafe
   (timeout, glapp, NaN, lutning), att failsafe låser sig och att
   uppdraget aldrig armar om. Mutationskontrollerade som PID:en.
@@ -198,7 +233,8 @@ duty 0. Motortestet (`mixer_test.conf`) går förbi commandern.
 
 ## Nästa steg (fas 1)
 
-1. Control: kaskad-PID (rate → attityd → höjd) i `run_commander()` när
-   `control_active`, mot `altitude_setpoint_m`, med dt från
-   `state.timestamp_us` (sim-tid).
-2. Estimator: komplementärfilter på accel/gyro, som ersätter ground truth.
+Fas 1 är klar: uppdraget flyger i Isaac med egen attitydskattning. Kvar
+innan fas 2, se `../NEXT_STEPS.md`:
+
+1. Höjd från en simulerad barometer (brus, drift) i stället för facit.
+2. Finjustering av gains i Isaac (rate-loopen kan troligen bli snabbare).

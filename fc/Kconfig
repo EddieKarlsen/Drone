@@ -44,6 +44,12 @@ config DRONE_SENSOR_TIMEOUT_MS
 	  fysiken still medan sim:en pausar, så värdet ska tåla att Isaac
 	  hackar. På riktig hårdvara bör det vara några få IMU-perioder.
 
+config DRONE_ATTITUDE_GROUND_TRUTH
+	bool "Ta attityden från sim:ens facit i stället för komplementärfiltret"
+	help
+	  För felsökning: isolerar regleringen från skattningen. Filtret
+	  körs ändå, så att skattningsfelet syns i loggen.
+
 config DRONE_AUTO_MISSION
 	bool "Kör fas 1-uppdraget automatiskt (arm, takeoff, hover, land)"
 	default y

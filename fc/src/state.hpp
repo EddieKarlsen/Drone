@@ -1,0 +1,30 @@
+#ifndef DRONE_FC_STATE_HPP_
+#define DRONE_FC_STATE_HPP_
+
+// Estimatorns utsignal, som delas av control-tråden, regulatorn och testerna.
+
+#include <math.h>
+#include <stdint.h>
+
+struct StateEstimate {
+    float attitude_rad[3];  // roll, pitch, yaw
+    float rate_rad_s[3];    // roll-, pitch-, yaw-rate (kroppsram)
+    float altitude_m;
+    float climb_rate_m_s;
+    // Horisontell hastighet i världsramen (x, y). Finns bara som ground
+    // truth i sim:en; på hårdvara kräver den GPS eller optiskt flöde.
+    float velocity_xy_m_s[2];
+    int64_t timestamp_us;
+};
+
+// Kvaternion (x, y, z, w) -> roll/pitch/yaw (ZYX-Euler).
+inline void quat_to_euler(const float q[4], float rpy[3])
+{
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    rpy[0] = atan2f(2.0f * (w * x + y * z), 1.0f - 2.0f * (x * x + y * y));
+    const float sinp = 2.0f * (w * y - z * x);
+    rpy[1] = fabsf(sinp) >= 1.0f ? copysignf(float(M_PI) / 2.0f, sinp) : asinf(sinp);
+    rpy[2] = atan2f(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
+}
+
+#endif /* DRONE_FC_STATE_HPP_ */
