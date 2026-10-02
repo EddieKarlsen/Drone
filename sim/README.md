@@ -37,6 +37,23 @@ cloud-Nucleus, så internet krävs då.
 `simulation_app.close()` hänger i `close_stage()` (100 % CPU, Isaac Sim 5.1),
 så skriptet avslutar med `skip_cleanup=True`.
 
+## Tester
+
+`tests/` körs med pytest (finns i NCS-toolchainen, se
+`../fc/scripts/ncs_env.sh`):
+
+- `test_bridge.py`: paketformatet, kontrakt mot FC-sidan (structen i
+  `sim_imu.c`, portar och kanaler i overlayn, antal rotorer) och
+  lockstep. Ingen FC behövs.
+- `test_fc_integration.py`: den riktiga FC-binären mot bryggan, inklusive
+  uppdraget och varje failsafe (sim:en tystnar, glapp, trasig data i
+  luften, lutning). Hoppas
+  över om inte `DRONE_FC_EXE` är satt.
+
+```sh
+../fc/scripts/run_integration.sh   # bygger FC:n och kör allt
+```
+
 ## Vad den gör
 
 - Spawnar NTNU ARL-Robot-1 (`isaaclab_assets.robots.arl_robot_1.ARL_ROBOT_1_CFG`)

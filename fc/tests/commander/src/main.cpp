@@ -1,0 +1,412 @@
+#include <math.h>
+
+// ztest:s tc_util.h gör en C-cast av en CONFIG_-konstant, och varningen
+// hamnar i autoconf.h (-imacros), som inte räknas som system-header.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+#include <zephyr/ztest.h>
+#pragma GCC diagnostic pop
+
+#include "commander.hpp"
+
+using commander::Command;
+using commander::Commander;
+using commander::Fault;
+using commander::Mission;
+using commander::Mode;
+
+namespace {
+
+constexpr int64_t kDtUs = 10000;  // 100 Hz
+constexpr float kTol = 1e-4f;
+constexpr float kDeg = float(M_PI) / 180.0f;
+
+// Matar commandern med sampel i 100 Hz.
+struct Rig {
+    Commander c{commander::Config{}};
+    int64_t t_us = 0;
+    float roll = 0.0f;
+    float pitch = 0.0f;
+    float alt = 0.0f;
+    float vz = 0.0f;
+
+    commander::Output step(int64_t dt_us = kDtUs)
+    {
+        t_us += dt_us;
+        return c.update({t_us, roll, pitch, alt, vz});
+    }
+    commander::Output run(int64_t duration_us)
+    {
+        commander::Output o = c.output();
+        for (int64_t t = 0; t < duration_us; t += kDtUs) {
+            o = step();
+        }
+        return o;
+    }
+    // Friska sensorer i 1 s (räknat från första samplet) och sedan Arm.
+    void arm()
+    {
+        run(1010000);
+        zassert_true(c.request(Command::kArm));
+    }
+    void fly_to_hover()
+    {
+        arm();
+        zassert_true(c.request(Command::kTakeoff));
+        alt = 1.0f;  // perfekt regulator: står på målhöjden när rampen når dit
+        run(3000000);
+        zassert_equal(c.mode(), Mode::kHover);
+    }
+};
+
+}  // namespace
+
+ZTEST_SUITE(commander, NULL, NULL, NULL, NULL, NULL);
+
+// --- Arm ---------------------------------------------------------------------
+
+ZTEST(commander, test_starts_disarmed)
+{
+    Rig r;
+    const commander::Output o = r.c.output();
+    zassert_equal(o.mode, Mode::kDisarmed);
+    zassert_false(o.motors_armed);
+    zassert_false(o.control_active);
+    zassert_equal(r.c.fault(), Fault::kNone);
+}
+
+ZTEST(commander, test_arm_needs_healthy_sensors)
+{
+    Rig r;
+    zassert_false(r.c.request(Command::kArm), "inga sampel än");
+    r.run(500000);
+    zassert_false(r.c.request(Command::kArm), "friska i bara 0,5 s");
+    r.run(510000);
+    zassert_true(r.c.request(Command::kArm));
+    const commander::Output o = r.c.output();
+    zassert_equal(o.mode, Mode::kIdle);
+    zassert_true(o.motors_armed);
+    zassert_false(o.control_active, "IDLE: motorerna på tomgång, ingen reglering");
+}
+
+ZTEST(commander, test_arm_refused_when_tilted_or_moving)
+{
+    Rig r;
+    r.roll = 15.0f * kDeg;
+    r.run(1100000);
+    zassert_false(r.c.request(Command::kArm));
+    r.roll = 0.0f;
+    r.pitch = -15.0f * kDeg;
+    r.step();
+    zassert_false(r.c.request(Command::kArm));
+    r.pitch = 0.0f;
+    r.vz = 0.5f;
+    r.step();
+    zassert_false(r.c.request(Command::kArm));
+    r.vz = 0.0f;
+    r.step();
+    zassert_true(r.c.request(Command::kArm));
+}
+
+ZTEST(commander, test_arm_refused_when_already_armed)
+{
+    Rig r;
+    r.arm();
+    zassert_false(r.c.request(Command::kArm));
+}
+
+// --- Takeoff, hover, land ----------------------------------------------------
+
+ZTEST(commander, test_takeoff_only_from_idle)
+{
+    Rig r;
+    r.run(1100000);
+    zassert_false(r.c.request(Command::kTakeoff), "inte armerad");
+    zassert_true(r.c.request(Command::kArm));
+    zassert_true(r.c.request(Command::kTakeoff));
+    zassert_false(r.c.request(Command::kTakeoff), "redan i TAKEOFF");
+}
+
+ZTEST(commander, test_takeoff_ramps_setpoint_from_ground)
+{
+    Rig r;
+    r.alt = 0.3f;  // markhöjd (spawn-höjd i sim:en)
+    r.arm();
+    zassert_true(r.c.request(Command::kTakeoff));
+    commander::Output o = r.c.output();
+    zassert_true(o.control_active);
+    zassert_within(o.altitude_setpoint_m, 0.3f, kTol);
+
+    o = r.run(1000000);
+    zassert_within(o.altitude_setpoint_m, 0.3f + 0.5f, 1e-3f, "0,5 m/s i 1 s");
+    o = r.run(2000000);
+    zassert_within(o.altitude_setpoint_m, 1.3f, kTol, "ska stanna vid målet");
+    zassert_equal(o.mode, Mode::kTakeoff, "drönaren har inte nått höjden");
+
+    r.alt = 1.25f;
+    o = r.step();
+    zassert_equal(o.mode, Mode::kHover);
+    zassert_within(o.altitude_setpoint_m, 1.3f, kTol);
+}
+
+ZTEST(commander, test_land_ramps_down_and_disarms)
+{
+    Rig r;
+    r.fly_to_hover();
+    zassert_true(r.c.request(Command::kLand));
+    commander::Output o = r.c.output();
+    zassert_equal(o.mode, Mode::kLand);
+    zassert_within(o.altitude_setpoint_m, 1.0f, kTol, "från uppmätt höjd");
+
+    o = r.run(1000000);
+    zassert_within(o.altitude_setpoint_m, 0.7f, 1e-3f, "0,3 m/s i 1 s");
+    o = r.run(5000000);
+    zassert_within(o.altitude_setpoint_m, -0.1f, kTol, "golv under marken");
+    zassert_equal(o.mode, Mode::kLand, "inte på marken än");
+
+    r.alt = 0.02f;
+    r.vz = -0.3f;
+    o = r.run(2000000);
+    zassert_equal(o.mode, Mode::kLand, "rör sig fortfarande");
+
+    r.vz = 0.0f;
+    o = r.run(900000);
+    zassert_equal(o.mode, Mode::kLand, "landad i under 1 s");
+    o = r.run(200000);
+    zassert_equal(o.mode, Mode::kDisarmed);
+    zassert_false(o.motors_armed);
+    zassert_equal(r.c.fault(), Fault::kNone);
+}
+
+// Land mitt i stigningen: börvärdet ligger före drönaren och ska börja
+// från uppmätt höjd, annars ger det en knuff uppåt.
+ZTEST(commander, test_land_during_takeoff_starts_at_measured_altitude)
+{
+    Rig r;
+    r.arm();
+    zassert_true(r.c.request(Command::kTakeoff));
+    r.run(1500000);
+    zassert_true(r.c.output().altitude_setpoint_m > 0.7f);
+    r.alt = 0.4f;
+    r.step();
+    zassert_true(r.c.request(Command::kLand));
+    zassert_within(r.c.output().altitude_setpoint_m, 0.4f, kTol);
+}
+
+ZTEST(commander, test_land_only_when_flying)
+{
+    Rig r;
+    zassert_false(r.c.request(Command::kLand));
+    r.arm();
+    zassert_false(r.c.request(Command::kLand), "IDLE: står redan på marken");
+}
+
+ZTEST(commander, test_disarm_always_accepted)
+{
+    Rig r;
+    r.fly_to_hover();
+    zassert_true(r.c.request(Command::kDisarm));
+    zassert_equal(r.c.mode(), Mode::kDisarmed);
+    zassert_false(r.c.output().motors_armed);
+}
+
+// --- Failsafe ----------------------------------------------------------------
+
+ZTEST(commander, test_sensor_timeout_triggers_failsafe)
+{
+    Rig r;
+    r.fly_to_hover();
+    const commander::Output o = r.c.sensor_timeout();
+    zassert_equal(o.mode, Mode::kFailsafe);
+    zassert_false(o.motors_armed);
+    zassert_false(o.control_active);
+    zassert_equal(r.c.fault(), Fault::kSensorTimeout);
+}
+
+ZTEST(commander, test_sensor_gap_triggers_failsafe)
+{
+    Rig r;
+    r.arm();
+    r.step(40000);
+    zassert_equal(r.c.mode(), Mode::kIdle, "40 ms är inom gränsen");
+    r.step(60000);
+    zassert_equal(r.c.mode(), Mode::kFailsafe);
+    zassert_equal(r.c.fault(), Fault::kSensorGap);
+}
+
+ZTEST(commander, test_invalid_sample_triggers_failsafe)
+{
+    const float bad[] = {NAN, INFINITY};
+    for (float b : bad) {
+        Rig r;
+        r.fly_to_hover();
+        r.alt = b;
+        r.step();
+        zassert_equal(r.c.mode(), Mode::kFailsafe);
+        zassert_equal(r.c.fault(), Fault::kSensorInvalid);
+    }
+}
+
+ZTEST(commander, test_tilt_triggers_failsafe)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.roll = 70.0f * kDeg;
+    r.run(100000);
+    zassert_equal(r.c.mode(), Mode::kHover, "kort lutning är ok");
+    r.roll = 0.0f;
+    r.step();
+    r.pitch = -70.0f * kDeg;
+    r.run(150000);
+    zassert_equal(r.c.mode(), Mode::kHover, "timern ska börja om");
+    r.run(100000);
+    zassert_equal(r.c.mode(), Mode::kFailsafe);
+    zassert_equal(r.c.fault(), Fault::kTilt);
+}
+
+// Även på marken med motorerna på tomgång: vält = av.
+ZTEST(commander, test_tilt_in_idle_triggers_failsafe)
+{
+    Rig r;
+    r.arm();
+    r.roll = 90.0f * kDeg;
+    r.run(300000);
+    zassert_equal(r.c.mode(), Mode::kFailsafe);
+}
+
+// Fel när drönaren är disarmad: ingen failsafe, men arm spärras tills
+// sensorerna varit friska i 1 s igen.
+ZTEST(commander, test_fault_while_disarmed_blocks_arm)
+{
+    Rig r;
+    r.run(1100000);
+    r.c.sensor_timeout();
+    zassert_equal(r.c.mode(), Mode::kDisarmed);
+    zassert_equal(r.c.fault(), Fault::kNone);
+    r.run(500000);
+    zassert_false(r.c.request(Command::kArm));
+    r.run(510000);
+    zassert_true(r.c.request(Command::kArm));
+}
+
+ZTEST(commander, test_failsafe_is_latched_until_healthy)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.c.sensor_timeout();
+    zassert_false(r.c.request(Command::kArm));
+    zassert_false(r.c.request(Command::kTakeoff));
+    zassert_false(r.c.request(Command::kLand));
+
+    r.run(900000);
+    zassert_equal(r.c.mode(), Mode::kFailsafe);
+    r.run(200000);
+    zassert_equal(r.c.mode(), Mode::kDisarmed, "friska i 1 s: tillbaka till DISARMED");
+    zassert_false(r.c.output().motors_armed, "armar aldrig av sig själv");
+    zassert_equal(r.c.fault(), Fault::kSensorTimeout, "orsaken ska finnas kvar");
+}
+
+ZTEST(commander, test_disarm_accepted_in_failsafe)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.c.sensor_timeout();
+    zassert_true(r.c.request(Command::kDisarm));
+    zassert_equal(r.c.mode(), Mode::kDisarmed);
+}
+
+ZTEST(commander, test_repeated_faults_restart_healthy_timer)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.c.sensor_timeout();
+    for (int i = 0; i < 5; i++) {
+        r.run(800000);
+        r.c.sensor_timeout();
+    }
+    zassert_equal(r.c.mode(), Mode::kFailsafe);
+    r.run(1100000);
+    zassert_equal(r.c.mode(), Mode::kDisarmed);
+}
+
+// --- Mission -----------------------------------------------------------------
+
+namespace {
+
+// Kör commander + uppdrag med en perfekt regulator (höjden följer
+// börvärdet). Returnerar antal Arm-begäranden som accepterats.
+int run_mission(Rig &r, Mission &m, int64_t duration_us)
+{
+    int arms = 0;
+    for (int64_t t = 0; t < duration_us; t += kDtUs) {
+        const commander::Output o = r.step();
+        if (o.control_active) {
+            r.alt = o.altitude_setpoint_m > 0.0f ? o.altitude_setpoint_m : 0.0f;
+        }
+        Command cmd;
+        if (m.step(r.t_us, r.c.mode(), cmd) && r.c.request(cmd) && cmd == Command::kArm) {
+            arms++;
+        }
+    }
+    return arms;
+}
+
+}  // namespace
+
+ZTEST(commander, test_mission_full_sequence)
+{
+    Rig r;
+    Mission m{Mission::Config{}};
+    // 1 s till arm, 1 s idle, ca 2 s stigning, 5 s hover, ca 3,7 s landning
+    // och 1 s landad.
+    const int arms = run_mission(r, m, 20000000);
+    zassert_equal(arms, 1);
+    zassert_true(m.done());
+    zassert_equal(r.c.mode(), Mode::kDisarmed);
+    zassert_equal(r.c.fault(), Fault::kNone);
+}
+
+ZTEST(commander, test_mission_reaches_hover)
+{
+    Rig r;
+    Mission m{Mission::Config{}};
+    run_mission(r, m, 5000000);
+    zassert_equal(r.c.mode(), Mode::kHover);
+    zassert_false(m.done());
+}
+
+ZTEST(commander, test_mission_aborts_on_failsafe)
+{
+    Rig r;
+    Mission m{Mission::Config{}};
+    run_mission(r, m, 5000000);
+    zassert_equal(r.c.mode(), Mode::kHover);
+    r.c.sensor_timeout();
+    r.alt = 0.0f;
+    const int arms = run_mission(r, m, 10000000);
+    zassert_true(m.done());
+    zassert_equal(arms, 0, "får inte arma igen efter failsafe");
+    zassert_equal(r.c.mode(), Mode::kDisarmed);
+}
+
+ZTEST(commander, test_mission_aborts_on_disarm)
+{
+    Rig r;
+    Mission m{Mission::Config{}};
+    run_mission(r, m, 5000000);
+    r.c.request(Command::kDisarm);
+    r.alt = 0.0f;
+    zassert_equal(run_mission(r, m, 10000000), 0);
+    zassert_true(m.done());
+}
+
+// Arm nekas (t.ex. lutar) -> uppdraget försöker igen tills det går.
+ZTEST(commander, test_mission_retries_arm)
+{
+    Rig r;
+    Mission m{Mission::Config{}};
+    r.roll = 20.0f * kDeg;
+    zassert_equal(run_mission(r, m, 3000000), 0);
+    r.roll = 0.0f;
+    zassert_equal(run_mission(r, m, 100000), 1);
+}

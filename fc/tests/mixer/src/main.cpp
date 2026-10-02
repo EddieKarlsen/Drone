@@ -1,6 +1,11 @@
 #include <math.h>
 
+// ztest:s tc_util.h gör en C-cast av en CONFIG_-konstant, och varningen
+// hamnar i autoconf.h (-imacros), som inte räknas som system-header.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
 #include <zephyr/ztest.h>
+#pragma GCC diagnostic pop
 
 #include "airframe.hpp"
 #include "mixer.hpp"
@@ -17,11 +22,11 @@ constexpr float kTol = 1e-4f;
 
 void assert_wrench_eq(const mixer::Wrench &a, const mixer::Wrench &b)
 {
-    zassert_within(a.thrust_n, b.thrust_n, kTol, "thrust %f != %f", (double)a.thrust_n,
-                   (double)b.thrust_n);
+    zassert_within(a.thrust_n, b.thrust_n, kTol, "thrust %f != %f", double(a.thrust_n),
+                   double(b.thrust_n));
     for (int i = 0; i < 3; i++) {
         zassert_within(a.torque_nm[i], b.torque_nm[i], kTol, "torque[%d] %f != %f", i,
-                       (double)a.torque_nm[i], (double)b.torque_nm[i]);
+                       double(a.torque_nm[i]), double(b.torque_nm[i]));
     }
 }
 

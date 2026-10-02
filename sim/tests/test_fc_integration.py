@@ -1,0 +1,264 @@
+"""Integrationstest: den riktiga FC-binären (native_sim) mot bryggan.
+
+Testet spelar sim och pratar wire-protokollet direkt via bridge.SimBridge,
+så att det kan kontrollera varje paket. Kräver en byggd FC-binär i
+miljövariabeln DRONE_FC_EXE, annars hoppas testerna över. Enklast:
+
+    fc/scripts/run_integration.sh
+
+som bygger FC:n med ASan/UBSan och kör alla tester i sim/tests.
+
+Portarna är de fasta från devicetree (5601/5602), så Isaac eller
+fake_sim.py får inte köra samtidigt.
+"""
+
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+
+import pytest
+
+import bridge
+from conftest import SIM_DIR
+
+FC_EXE = os.environ.get("DRONE_FC_EXE")
+pytestmark = pytest.mark.skipif(not FC_EXE, reason="DRONE_FC_EXE inte satt (se fc/scripts/run_integration.sh)")
+
+DT_US = 10_000  # 100 Hz som Isaac-scenen
+REPLY_TIMEOUT_S = 0.5
+SANITIZER_RE = re.compile(r"Sanitizer|runtime error:", re.I)
+
+
+class Fc:
+    def __init__(self, log_path):
+        self.log_path = log_path
+        self._log = open(log_path, "w")
+        self.proc = subprocess.Popen([FC_EXE], stdout=self._log, stderr=subprocess.STDOUT)
+
+    def log(self) -> str:
+        if not self._log.closed:
+            self._log.flush()
+        return self.log_path.read_text(errors="replace")
+
+    def stop(self) -> int:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self._log.close()
+        return self.proc.returncode
+
+
+class Sim:
+    """Minimal sim-sida: skickar state, väntar på exakt ett motorpaket."""
+
+    def __init__(self):
+        self.bridge = bridge.SimBridge()
+        self.t_us = 0
+
+    def close(self):
+        self.bridge._cmd_sock.close()
+        self.bridge._state_sock.close()
+
+    def send(self, quat=(0.0, 0.0, 0.0, 1.0), gyro=(0.0, 0.0, 0.0), accel=(0.0, 0.0, 9.81),
+             pos=(0.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), dt_us=DT_US):
+        self.t_us += dt_us
+        self.bridge.send_state(self.t_us, quat, gyro, accel, pos, vel)
+
+    def step(self, **state) -> list[float]:
+        """Ett fysiksteg i lockstep. Returnerar FC:ns duty."""
+        before = self.bridge.cmd_packets
+        self.send(**state)
+        assert self.bridge.wait_for_motor_duty(REPLY_TIMEOUT_S), f"inget svar från FC vid t={self.t_us} us"
+        assert self.bridge.cmd_packets == before + 1, "FC:n svarade med fler än ett paket"
+        return self.bridge.latest_motor_duty()
+
+    def connect(self, timeout_s=10.0):
+        deadline = time.monotonic() + timeout_s
+        while not self.bridge.connected:
+            assert time.monotonic() < deadline, "FC:n svarade aldrig"
+            self.send()
+            self.bridge.wait_for_motor_duty(0.2)
+        # Töm eventuella sena svar från uppkopplingen innan lockstep mäts.
+        time.sleep(0.1)
+        self.bridge.latest_motor_duty()
+
+
+@pytest.fixture
+def fc(tmp_path):
+    f = Fc(tmp_path / "fc.log")
+    yield f
+    rc = f.stop()
+    log = f.log()
+    assert not SANITIZER_RE.search(log), f"sanitizer-fynd i FC-loggen:\n{log}"
+    assert rc in (0, -15), f"FC avslutades med {rc}:\n{log}"
+
+
+@pytest.fixture
+def sim(fc):
+    s = Sim()
+    s.connect()
+    yield s
+    s.close()
+
+
+def assert_valid_duty(duty):
+    assert len(duty) == bridge.NUM_MOTORS
+    for d in duty:
+        assert math.isfinite(d) and 0.0 <= d <= 1.0, duty
+
+
+def test_lockstep_one_reply_per_state(sim):
+    for _ in range(200):  # 2 s sim-tid
+        assert_valid_duty(sim.step())
+    # Inga sena extrapaket efter sista steget.
+    assert not sim.bridge.wait_for_motor_duty(0.2)
+
+
+def test_fc_logs_state(fc, sim):
+    for _ in range(150):
+        sim.step(pos=(0.0, 0.0, 1.25), vel=(0.0, 0.0, -0.5))
+    log = fc.log()
+    assert re.search(r"alt=1250 mm vz=-500 mm/s", log), log
+
+
+def test_wrong_size_packet_is_ignored(fc, sim):
+    before = sim.bridge.cmd_packets
+    sim.bridge._state_sock.sendto(b"\x00" * 10, sim.bridge._state_addr)
+    assert not sim.bridge.wait_for_motor_duty(0.3), "FC:n ska inte svara på trasiga paket"
+    assert sim.bridge.cmd_packets == before
+    assert "fel paketstorlek" in fc.log()
+    for _ in range(10):
+        assert_valid_duty(sim.step())
+
+
+# NaN/inf/orimliga värden kastas av sim_imu-drivrutinen (som ett CRC-fel):
+# inget svar, ingenting når regleringen, och FC:n fortsätter som vanligt
+# när giltiga paket kommer igen.
+@pytest.mark.parametrize("state", [
+    dict(quat=(math.nan,) * 4),
+    dict(gyro=(math.inf, -math.inf, math.nan)),
+    dict(accel=(math.nan,) * 3),
+    dict(pos=(0.0, 0.0, math.nan), vel=(0.0, 0.0, math.inf)),
+    dict(pos=(0.0, 0.0, 1e7)),
+], ids=["nan-quat", "inf-gyro", "nan-accel", "nan-pos", "too-large"])
+def test_invalid_state_is_dropped(fc, sim, state):
+    for _ in range(3):
+        before = sim.bridge.cmd_packets
+        sim.send(**state)
+        assert not sim.bridge.wait_for_motor_duty(0.2), "FC:n ska inte svara på ogiltig data"
+        assert sim.bridge.cmd_packets == before
+    assert "ogiltigt sim-paket kastat" in fc.log()
+    for _ in range(10):
+        assert_valid_duty(sim.step())
+
+
+# Giltig men extrem sim-data får aldrig ge ogiltig duty, krascha FC:n eller
+# bryta lockstep. Viktigt när control-tråden får riktiga regulatorer.
+@pytest.mark.parametrize("state", [
+    dict(quat=(0.0, 0.0, 0.0, 0.0)),
+    dict(quat=(0.0, 1.0, 0.0, 0.0)),  # upp och ner
+    dict(gyro=(1e6, -1e6, 1e6), pos=(0.0, 0.0, 1e6)),
+    dict(dt_us=0),
+    dict(dt_us=5_000_000),  # glapp i sim-tiden
+], ids=["zero-quat", "flipped", "huge", "dt0", "gap"])
+def test_bad_state_gives_valid_duty(sim, state):
+    for _ in range(3):
+        assert_valid_duty(sim.step(**state))
+    for _ in range(105):  # förbi nästa 1 Hz-logg, som också ska tåla datan
+        assert_valid_duty(sim.step(**state))
+    for _ in range(10):
+        assert_valid_duty(sim.step())
+
+
+def test_fake_sim_runs_against_fc(fc):
+    out = subprocess.run([sys.executable, str(SIM_DIR / "fake_sim.py"), "--duration", "1"],
+                         capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    m = re.search(r"klart: (\d+) steg, (\d+) motorpaket", out.stdout)
+    assert m, out.stdout
+    steps, packets = int(m.group(1)), int(m.group(2))
+    assert steps == 100
+    assert packets >= steps
+
+
+# --- Commander: uppdrag och failsafe ------------------------------------------
+#
+# FC:n armar 1 s efter första samplet och begär takeoff efter 1 s på
+# tomgång (CONFIG_DRONE_AUTO_MISSION). Så länge regulatorerna är en stub
+# stannar den i TAKEOFF, vilket räcker för att testa failsafe i luften.
+
+ROLL_90 = (math.sin(math.pi / 4), 0.0, 0.0, math.cos(math.pi / 4))
+
+
+def fly_until_takeoff(fc, sim):
+    for _ in range(250):  # 2,5 s sim-tid
+        assert_valid_duty(sim.step())
+    log = fc.log()
+    assert "läge DISARMED -> IDLE" in log, log
+    assert "läge IDLE -> TAKEOFF" in log, log
+
+
+def assert_not_rearmed(fc, sim):
+    for _ in range(300):  # 3 s: friska sensorer, uppdraget ska inte arma igen
+        assert_valid_duty(sim.step())
+    log = fc.log()
+    assert "läge FAILSAFE -> DISARMED" in log, log
+    assert log.count("-> IDLE") == 1, log
+
+
+def test_mission_arms_and_takes_off(fc, sim):
+    fly_until_takeoff(fc, sim)
+    assert "FAILSAFE" not in fc.log()
+
+
+def test_disarmed_until_sensors_healthy(fc, sim):
+    for _ in range(90):  # under 1 s: får inte arma
+        assert_valid_duty(sim.step())
+    assert "-> IDLE" not in fc.log()
+
+
+# Sim:en tystnar (kraschar/hänger) när drönaren är i luften: FC:n ska
+# själv, utan nytt state, skicka duty 0 inom CONFIG_DRONE_SENSOR_TIMEOUT_MS.
+def test_failsafe_on_sim_silence(fc, sim):
+    fly_until_takeoff(fc, sim)
+    t0 = time.monotonic()
+    assert sim.bridge.wait_for_motor_duty(2.0), "FC:n skickade inget när sim:en tystnade"
+    assert time.monotonic() - t0 >= 0.3, "för tidigt: ska vänta ut timeouten"
+    assert sim.bridge.latest_motor_duty() == [0.0] * bridge.NUM_MOTORS
+    assert "läge TAKEOFF -> FAILSAFE (sensor-timeout)" in fc.log()
+    # Bara ett paket: motorerna är redan av, inget att upprepa.
+    assert not sim.bridge.wait_for_motor_duty(1.0)
+    assert_not_rearmed(fc, sim)
+
+
+def test_failsafe_on_sensor_gap(fc, sim):
+    fly_until_takeoff(fc, sim)
+    assert_valid_duty(sim.step(dt_us=100_000))
+    assert "läge TAKEOFF -> FAILSAFE (glapp i sensordata)" in fc.log()
+    assert_not_rearmed(fc, sim)
+
+
+# Trasig data i luften: paketen kastas av drivrutinen, och nästa giltiga
+# sample har ett glapp i sim-tid.
+def test_failsafe_on_invalid_data_in_flight(fc, sim):
+    fly_until_takeoff(fc, sim)
+    for _ in range(10):
+        sim.send(quat=(math.nan,) * 4)
+    assert_valid_duty(sim.step())
+    log = fc.log()
+    assert "ogiltigt sim-paket kastat" in log
+    assert "läge TAKEOFF -> FAILSAFE (glapp i sensordata)" in log, log
+
+
+def test_failsafe_on_tilt(fc, sim):
+    fly_until_takeoff(fc, sim)
+    for _ in range(30):  # 0,3 s upp och ner
+        assert_valid_duty(sim.step(quat=ROLL_90))
+    assert "läge TAKEOFF -> FAILSAFE (lutning)" in fc.log()

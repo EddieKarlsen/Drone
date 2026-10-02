@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <math.h>
 
 #include <zephyr/device.h>
@@ -9,6 +10,7 @@
 #include <drone/sim_imu.h>
 
 #include "airframe.hpp"
+#include "commander.hpp"
 #include "mixer.hpp"
 
 LOG_MODULE_REGISTER(drone_fc, LOG_LEVEL_INF);
@@ -57,6 +59,7 @@ struct StateEstimate {
 // Control -> mixer: önskad kraft/moment i kroppsramen.
 struct ControlOutput {
     mixer::Wrench wrench;
+    bool motors_armed;  // false: duty 0 på alla motorer, mixern förbigås
     int64_t timestamp_us;
 };
 
@@ -74,13 +77,25 @@ void imu_drdy_handler(const struct device *, const struct sensor_trigger *)
     k_sem_give(&imu_drdy_sem);
 }
 
-void get_floats(enum sensor_channel chan, float *dst, size_t n)
+bool get_floats(enum sensor_channel chan, float *dst, size_t n)
 {
     struct sensor_value val[4];
-    sensor_channel_get(imu, chan, val);
+    if (sensor_channel_get(imu, chan, val) != 0) {
+        return false;
+    }
     for (size_t i = 0; i < n; i++) {
         dst[i] = sensor_value_to_float(&val[i]);
     }
+    return true;
+}
+
+// float -> heltal för loggning, utan UB: mättar och visar NaN som INT_MIN.
+int log_int(float v)
+{
+    if (isnan(v)) {
+        return INT_MIN;
+    }
+    return int(fminf(fmaxf(v, -2.0e9f), 2.0e9f));
 }
 
 // Väntar på DRDY från IMU:n (i sim: ett nytt state-paket från Isaac Lab,
@@ -107,14 +122,18 @@ void sensor_thread_fn(void *, void *, void *)
         }
 
         SensorFrame frame{};
-        get_floats(SENSOR_CHAN_ACCEL_XYZ, frame.imu.accel, 3);
-        get_floats(SENSOR_CHAN_GYRO_XYZ, frame.imu.gyro, 3);
-        get_floats(SENSOR_CHAN_GAME_ROTATION_VECTOR, frame.truth.quat, 4);
-        get_floats(static_cast<sensor_channel>(SENSOR_CHAN_SIM_POS_XYZ), frame.truth.pos_m, 3);
-        get_floats(static_cast<sensor_channel>(SENSOR_CHAN_SIM_VEL_XYZ), frame.truth.vel_m_s, 3);
-
         struct sensor_value t;
-        sensor_channel_get(imu, static_cast<sensor_channel>(SENSOR_CHAN_SIM_TIME), &t);
+        const bool ok =
+            get_floats(SENSOR_CHAN_ACCEL_XYZ, frame.imu.accel, 3) &&
+            get_floats(SENSOR_CHAN_GYRO_XYZ, frame.imu.gyro, 3) &&
+            get_floats(SENSOR_CHAN_GAME_ROTATION_VECTOR, frame.truth.quat, 4) &&
+            get_floats(static_cast<sensor_channel>(SENSOR_CHAN_SIM_POS_XYZ), frame.truth.pos_m, 3) &&
+            get_floats(static_cast<sensor_channel>(SENSOR_CHAN_SIM_VEL_XYZ), frame.truth.vel_m_s, 3) &&
+            sensor_channel_get(imu, static_cast<sensor_channel>(SENSOR_CHAN_SIM_TIME), &t) == 0;
+        if (!ok) {
+            LOG_WRN_ONCE("kunde inte läsa IMU-kanalerna, samplet hoppas över");
+            continue;
+        }
         frame.imu.timestamp_us = int64_t(t.val1) * 1000000 + t.val2;
 
         k_msgq_put(&sensor_msgq, &frame, K_NO_WAIT);
@@ -217,29 +236,83 @@ mixer::Wrench mixer_test_wrench(const StateEstimate &state)
     return {};
 }
 
-// TODO(fas 1): kaskad-PID (rate -> attityd -> höjd) mot mål-hover-höjd.
-// Använd state.timestamp_us (sim-tid) för dt, inte k_uptime — sim och FC
-// går i lockstep men inte nödvändigtvis i realtid.
+commander::Commander flight_commander{commander::Config{}};
+commander::Mission mission{commander::Mission::Config{}};
+
+void log_mode_change(commander::Mode from, commander::Mode to)
+{
+    if (from == to) {
+        return;
+    }
+    if (to == commander::Mode::kFailsafe) {
+        LOG_WRN("läge %s -> FAILSAFE (%s), motorerna av", commander::mode_name(from),
+                commander::fault_name(flight_commander.fault()));
+    } else {
+        LOG_INF("läge %s -> %s", commander::mode_name(from), commander::mode_name(to));
+    }
+}
+
+// Commander + uppdrag för ett sample. Returnerar vad mixern ska göra.
+ControlOutput run_commander(const StateEstimate &state)
+{
+    const commander::Mode before = flight_commander.mode();
+    commander::Output o = flight_commander.update({state.timestamp_us, state.attitude_rad[0],
+                                                   state.attitude_rad[1], state.altitude_m,
+                                                   state.climb_rate_m_s});
+    commander::Command cmd;
+    if (IS_ENABLED(CONFIG_DRONE_AUTO_MISSION) && mission.step(state.timestamp_us, o.mode, cmd) &&
+        flight_commander.request(cmd)) {
+        o = flight_commander.output();
+    }
+    log_mode_change(before, o.mode);
+
+    ControlOutput out{};
+    out.timestamp_us = state.timestamp_us;
+    out.motors_armed = o.motors_armed;
+    // TODO(fas 1): kaskad-PID (rate -> attityd -> höjd) när o.control_active,
+    // mot o.altitude_setpoint_m. Nollställ regulatorerna när control_active
+    // slår om. Använd state.timestamp_us (sim-tid) för dt, inte k_uptime.
+    return out;
+}
+
+// Väntar på state från estimatorn. Kommer inget inom
+// CONFIG_DRONE_SENSOR_TIMEOUT_MS (väggklocka) räknas sensorerna som borta:
+// commandern går till failsafe och motorerna stängs av direkt, utan att
+// vänta på nästa sample.
 void control_thread_fn(void *, void *, void *)
 {
     StateEstimate state;
     int64_t last_log_us = -kLogPeriodUs;
     while (true) {
-        if (k_msgq_get(&state_msgq, &state, K_FOREVER) == 0) {
-            if (state.timestamp_us - last_log_us >= kLogPeriodUs) {
-                last_log_us = state.timestamp_us;
-                LOG_INF("t=%lld ms rpy=[%d %d %d] mrad alt=%d mm vz=%d mm/s",
-                        state.timestamp_us / 1000, (int)(state.attitude_rad[0] * 1000),
-                        (int)(state.attitude_rad[1] * 1000), (int)(state.attitude_rad[2] * 1000),
-                        (int)(state.altitude_m * 1000), (int)(state.climb_rate_m_s * 1000));
+        if (k_msgq_get(&state_msgq, &state, K_MSEC(CONFIG_DRONE_SENSOR_TIMEOUT_MS)) != 0) {
+            const commander::Mode before = flight_commander.mode();
+            const commander::Output o = flight_commander.sensor_timeout();
+            if (o.mode != before) {
+                log_mode_change(before, o.mode);
+                const ControlOutput off{};
+                k_msgq_put(&control_msgq, &off, K_NO_WAIT);
             }
-            ControlOutput out{};
-            out.timestamp_us = state.timestamp_us;
-            if (IS_ENABLED(CONFIG_DRONE_MIXER_TEST)) {
-                out.wrench = mixer_test_wrench(state);
-            }
-            k_msgq_put(&control_msgq, &out, K_NO_WAIT);
+            continue;
         }
+        if (state.timestamp_us - last_log_us >= kLogPeriodUs) {
+            last_log_us = state.timestamp_us;
+            LOG_INF("t=%lld ms %s rpy=[%d %d %d] mrad alt=%d mm vz=%d mm/s",
+                    state.timestamp_us / 1000, commander::mode_name(flight_commander.mode()),
+                    log_int(state.attitude_rad[0] * 1000), log_int(state.attitude_rad[1] * 1000),
+                    log_int(state.attitude_rad[2] * 1000), log_int(state.altitude_m * 1000),
+                    log_int(state.climb_rate_m_s * 1000));
+        }
+
+        ControlOutput out{};
+        if (IS_ENABLED(CONFIG_DRONE_MIXER_TEST)) {
+            // Motortestet går förbi commandern (ingen arm, ingen failsafe).
+            out.timestamp_us = state.timestamp_us;
+            out.motors_armed = true;
+            out.wrench = mixer_test_wrench(state);
+        } else {
+            out = run_commander(state);
+        }
+        k_msgq_put(&control_msgq, &out, K_NO_WAIT);
     }
 }
 
@@ -260,12 +333,19 @@ void mixer_thread_fn(void *, void *, void *)
     ControlOutput in;
     while (true) {
         if (k_msgq_get(&control_msgq, &in, K_FOREVER) == 0) {
-            float thrust_n[kNumMotors];
-            motor_mixer.mix(in.wrench, thrust_n);
+            // Disarmad: duty 0 direkt. Mixern skulle annars lyfta thrusten
+            // för att kunna ge ett begärt moment, och motorerna snurra.
+            float duty[kNumMotors] = {};
+            if (in.motors_armed) {
+                float thrust_n[kNumMotors];
+                motor_mixer.mix(in.wrench, thrust_n);
+                for (int i = 0; i < kNumMotors; i++) {
+                    duty[i] = fminf(fmaxf(airframe::thrust_to_duty(thrust_n[i]), 0.0f), 1.0f);
+                }
+            }
             // Skrivs i ordning 0..3: sim-PWM:en skickar paketet på sista kanalen.
             for (int i = 0; i < kNumMotors; i++) {
-                const float duty = fminf(fmaxf(airframe::thrust_to_duty(thrust_n[i]), 0.0f), 1.0f);
-                pwm_set_pulse_dt(&motors[i], uint32_t(duty * float(motors[i].period)));
+                pwm_set_pulse_dt(&motors[i], uint32_t(duty[i] * float(motors[i].period)));
             }
         }
     }
@@ -273,10 +353,14 @@ void mixer_thread_fn(void *, void *, void *)
 
 }  // namespace
 
+// K_THREAD_DEFINE gör en C-cast av entry-funktionen inuti Zephyr-makrot.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
 K_THREAD_DEFINE(sensor_tid, 2048, sensor_thread_fn, NULL, NULL, NULL, 5, 0, 0);
 K_THREAD_DEFINE(estimator_tid, 1024, estimator_thread_fn, NULL, NULL, NULL, 5, 0, 0);
 K_THREAD_DEFINE(control_tid, 1024, control_thread_fn, NULL, NULL, NULL, 5, 0, 0);
 K_THREAD_DEFINE(mixer_tid, 1024, mixer_thread_fn, NULL, NULL, NULL, 5, 0, 0);
+#pragma GCC diagnostic pop
 
 int main(void)
 {

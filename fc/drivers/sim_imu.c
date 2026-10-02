@@ -3,7 +3,7 @@
  * över UDP och exponerar den via Zephyrs sensor-API.
  *
  * Wire-format (sim -> FC, little-endian, 72 byte), se även
- * ../../sim/launch_hover_env.py:
+ * ../../sim/bridge.py:
  *   uint64 timestamp_us      sim-tid
  *   float  quat[4]           attityd x, y, z, w (kropp -> värld)
  *   float  gyro[3]           vinkelhastighet i kroppsramen, rad/s
@@ -11,13 +11,16 @@
  *   float  pos[3]            position i världsramen, m
  *   float  vel[3]            hastighet i världsramen, m/s
  *
- * Varje mottaget paket triggar SENSOR_TRIG_DATA_READY från drivrutinens
- * egen tråd, som ett DRDY-avbrott på en riktig IMU.
+ * Varje giltigt paket triggar SENSOR_TRIG_DATA_READY från drivrutinens
+ * egen tråd, som ett DRDY-avbrott på en riktig IMU. Paket med NaN/inf
+ * eller orimligt stora värden kastas (som ett CRC-fel på en riktig buss),
+ * så att trasig data aldrig når regleringen.
  */
 
 #define DT_DRV_COMPAT drone_sim_imu
 
 #include <errno.h>
+#include <math.h>
 #include <string.h>
 
 #include <zephyr/device.h>
@@ -42,6 +45,11 @@ struct sim_imu_packet {
 /* Naturligt utan padding (8 + 16 * 4 byte), så ingen __packed behövs. */
 BUILD_ASSERT(sizeof(struct sim_imu_packet) == 72, "sim-protokollet är 72 byte");
 
+/* Gräns för alla flyttal i paketet. Långt över vad en drönare ser, och
+ * långt inom vad sensor_value (int32 heltalsdel) kan representera.
+ */
+#define SIM_IMU_MAX_ABS 1.0e6f
+
 struct sim_imu_config {
 	uint16_t port;
 };
@@ -51,6 +59,7 @@ struct sim_imu_data {
 	struct sim_imu_packet latest; /* skrivs av mottagartråden */
 	struct sim_imu_packet sample; /* snapshot från senaste sample_fetch */
 	bool have_packet;
+	uint32_t invalid_packets; /* bara mottagartråden */
 
 	sensor_trigger_handler_t drdy_handler;
 	const struct sensor_trigger *drdy_trigger;
@@ -83,6 +92,19 @@ static int open_socket(uint16_t port)
 	return sock;
 }
 
+static bool packet_is_valid(const struct sim_imu_packet *pkt)
+{
+	const float *f = pkt->quat;
+	const size_t n = (sizeof(*pkt) - offsetof(struct sim_imu_packet, quat)) / sizeof(float);
+
+	for (size_t i = 0; i < n; i++) {
+		if (!isfinite(f[i]) || fabsf(f[i]) > SIM_IMU_MAX_ABS) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static void sim_imu_thread(void *p1, void *p2, void *p3)
 {
 	const struct device *dev = p1;
@@ -109,6 +131,14 @@ static void sim_imu_thread(void *p1, void *p2, void *p3)
 				k_sleep(K_MSEC(10));
 			} else {
 				LOG_WRN("fel paketstorlek %d, förväntade %u", (int)len, sizeof(pkt));
+			}
+			continue;
+		}
+		if (!packet_is_valid(&pkt)) {
+			/* Logga första och sedan var hundrade, inte 100 gånger per sekund. */
+			if (data->invalid_packets++ % 100 == 0) {
+				LOG_WRN("ogiltigt sim-paket kastat (NaN/inf/för stort), %u totalt",
+					data->invalid_packets);
 			}
 			continue;
 		}
@@ -144,11 +174,19 @@ static int sim_imu_sample_fetch(const struct device *dev, enum sensor_channel ch
 	return ret;
 }
 
-static void put_floats(struct sensor_value *val, const float *src, size_t n)
+/* Värdena är redan kontrollerade i packet_is_valid(), så omvandlingen kan
+ * inte misslyckas. Kontrollera ändå: ett -ERANGE lämnar val oinitierat.
+ */
+static int put_floats(struct sensor_value *val, const float *src, size_t n)
 {
 	for (size_t i = 0; i < n; i++) {
-		sensor_value_from_float(&val[i], src[i]);
+		int ret = sensor_value_from_float(&val[i], src[i]);
+
+		if (ret < 0) {
+			return ret;
+		}
 	}
+	return 0;
 }
 
 static int sim_imu_channel_get(const struct device *dev, enum sensor_channel chan,
@@ -158,33 +196,25 @@ static int sim_imu_channel_get(const struct device *dev, enum sensor_channel cha
 
 	switch ((int)chan) {
 	case SENSOR_CHAN_ACCEL_XYZ:
-		put_floats(val, s->accel, 3);
-		break;
+		return put_floats(val, s->accel, 3);
 	case SENSOR_CHAN_ACCEL_X:
 	case SENSOR_CHAN_ACCEL_Y:
 	case SENSOR_CHAN_ACCEL_Z:
-		put_floats(val, &s->accel[chan - SENSOR_CHAN_ACCEL_X], 1);
-		break;
+		return put_floats(val, &s->accel[chan - SENSOR_CHAN_ACCEL_X], 1);
 	case SENSOR_CHAN_GYRO_XYZ:
-		put_floats(val, s->gyro, 3);
-		break;
+		return put_floats(val, s->gyro, 3);
 	case SENSOR_CHAN_GYRO_X:
 	case SENSOR_CHAN_GYRO_Y:
 	case SENSOR_CHAN_GYRO_Z:
-		put_floats(val, &s->gyro[chan - SENSOR_CHAN_GYRO_X], 1);
-		break;
+		return put_floats(val, &s->gyro[chan - SENSOR_CHAN_GYRO_X], 1);
 	case SENSOR_CHAN_GAME_ROTATION_VECTOR:
-		put_floats(val, s->quat, 4);
-		break;
+		return put_floats(val, s->quat, 4);
 	case SENSOR_CHAN_ALTITUDE:
-		put_floats(val, &s->pos[2], 1);
-		break;
+		return put_floats(val, &s->pos[2], 1);
 	case SENSOR_CHAN_SIM_POS_XYZ:
-		put_floats(val, s->pos, 3);
-		break;
+		return put_floats(val, s->pos, 3);
 	case SENSOR_CHAN_SIM_VEL_XYZ:
-		put_floats(val, s->vel, 3);
-		break;
+		return put_floats(val, s->vel, 3);
 	case SENSOR_CHAN_SIM_TIME:
 		val->val1 = (int32_t)(s->timestamp_us / 1000000U);
 		val->val2 = (int32_t)(s->timestamp_us % 1000000U);
@@ -228,8 +258,11 @@ static int sim_imu_init(const struct device *dev)
 	/* Socketen öppnas i tråden: nätverksstacken är inte nödvändigtvis
 	 * uppe än när drivrutinen initieras.
 	 */
+	/* Trådargumentet är void *. Via uintptr_t blir const-borttagningen
+	 * explicit (tråden läser bara dev).
+	 */
 	k_thread_create(&data->thread, data->stack, K_KERNEL_STACK_SIZEOF(data->stack),
-			sim_imu_thread, (void *)dev, NULL, NULL,
+			sim_imu_thread, (void *)(uintptr_t)dev, NULL, NULL,
 			K_PRIO_PREEMPT(CONFIG_DRONE_SIM_IMU_THREAD_PRIORITY), 0, K_NO_WAIT);
 	k_thread_name_set(&data->thread, dev->name);
 

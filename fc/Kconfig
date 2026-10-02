@@ -34,6 +34,23 @@ config DRONE_MIXER_TEST
 	  thrust-pulser, och resultatet loggas. Kör sim:en i viktlöshet
 	  (launch_hover_env.py --zero-g). Aktiveras med mixer_test.conf.
 
+config DRONE_SENSOR_TIMEOUT_MS
+	int "Sensor-timeout (ms, väggklocka) innan failsafe"
+	default 500
+	help
+	  Kommer inget state till control-tråden på så här länge räknas
+	  sensorerna som borta och motorerna stängs av (commander.hpp). Glapp
+	  i sim-tid fångas separat (sensor_gap_us, 50 ms). I lockstep står
+	  fysiken still medan sim:en pausar, så värdet ska tåla att Isaac
+	  hackar. På riktig hårdvara bör det vara några få IMU-perioder.
+
+config DRONE_AUTO_MISSION
+	bool "Kör fas 1-uppdraget automatiskt (arm, takeoff, hover, land)"
+	default y
+	help
+	  Arm 1 s efter första samplet, takeoff efter 1 s på tomgång, hover
+	  i 5 s och sedan landning. Körs en gång och avbryts av failsafe.
+
 endmenu
 
 source "Kconfig.zephyr"

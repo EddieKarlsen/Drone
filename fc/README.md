@@ -4,7 +4,9 @@ Fas 1-skelett: fyra trådar (sensor → estimator → control → mixer)
 kopplade via `k_msgq`. Sensor- och mixer-trådarna pratar med sim:en via
 två "fake drivers" bakom Zephyrs sensor- och PWM-API:er. Estimatorn
 skickar ground truth vidare, och mixern är klar och verifierad i Isaac.
-Control är fortfarande en stub (noll thrust, motorerna går på tomgång). Verifierad byggbar/körbar under `native_sim/native/64` och
+Commandern (state machine och failsafe) är inkopplad och kör fas
+1-uppdraget, men regulatorerna är fortfarande en stub (noll wrench), så
+drönaren stannar i TAKEOFF på marken. Verifierad byggbar/körbar under `native_sim/native/64` och
 end-to-end i lockstep mot både `../sim/fake_sim.py` och Isaac Lab
 (`../sim/launch_hover_env.py --headless`).
 
@@ -66,7 +68,17 @@ multilib och är verifierad fungerande.
 - `src/mixer.hpp/.cpp`: kraft/moment → thrust per rotor, som pseudoinversen
   av effektivitetsmatrisen. Om något mättas behålls momentet (attityden)
   och total thrust offras. Mixern är ren C++ utan Zephyr-beroenden.
-- `tests/mixer/`: ztest-enhetstester för mixern.
+- `src/commander.hpp/.cpp`: flyglägen (DISARMED, IDLE, TAKEOFF, HOVER,
+  LAND, FAILSAFE), failsafe och fas 1-uppdraget. Diagram och regler står
+  överst i headern. Ren C++.
+- `src/pid.hpp/.cpp`: PID för kaskaden. Anti-windup, D på mätvärdet med
+  valfritt lågpass, skydd mot NaN, dt ≤ 0 och glapp. Ren C++.
+- `tests/`: ztest-sviter, se "Tester".
+- `scripts/run_tests.sh`: kör enhetstesterna med twister och sanitizers.
+- `scripts/run_integration.sh`: bygger FC:n med sanitizers och kör
+  `../sim/tests` mot den.
+- `scripts/ncs_env.sh`: NCS-miljön (`source fc/scripts/ncs_env.sh` för
+  att få `west` och toolchainens `python3` med pytest i skalet).
 - `drivers/sim_imu.c` (`drone,sim-imu`): tar emot sim-state över UDP.
   Ger accel/gyro/attityd via standardkanaler och ground truth via extra
   kanaler i `include/drone/sim_imu.h`.
@@ -77,14 +89,77 @@ multilib och är verifierad fungerande.
   mot en riktig board-overlay, och applikationskoden rörs inte.
 - `dts/bindings/`, `Kconfig`: bindings och Kconfig för drivrutinerna.
 
+## Kompilatorflaggor
+
+Vår egen kod (app-target, drivrutinerna och testerna) byggs med en
+defensiv uppsättning varningar från `cmake/strict_warnings.cmake`, och
+`CONFIG_COMPILER_WARNINGS_AS_ERRORS` gör dem till fel. Några exempel:
+`-Wextra -Wshadow -Wconversion -Wsign-conversion -Wfloat-equal
+-Wdouble-promotion -Wold-style-cast -Wnull-dereference -Wswitch-enum
+-Wstack-usage=512 -Wvla`. Zephyrs headers markeras som system-headers
+för vår target, annars ger de ett par hundra varningar som inte är våra.
+
+Undantag som är medvetna: `K_THREAD_DEFINE` i `main.cpp` och
+`#include <zephyr/ztest.h>` i testerna stänger lokalt av
+`-Wold-style-cast`, eftersom casten sker inne i Zephyrs makron.
+
+`prj.conf` slår dessutom på körtidsskydd: `CONFIG_ASSERT` (kernel-asserts),
+`CONFIG_STACK_SENTINEL` (stacköverskrivning upptäcks vid kontextbyte) och
+`CONFIG_STACK_CANARIES` (`-fstack-protector`).
+
 ## Tester
 
-Mixerns enhetstester (ztest, körs som native_sim-binär):
+Enhetstesterna använder ztest och körs med twister som native_sim-binärer,
+med AddressSanitizer och UndefinedBehaviorSanitizer. Varningar räknas som
+fel (`CONFIG_COMPILER_WARNINGS_AS_ERRORS`). Skriptet sätter själv upp
+NCS-miljön:
 
 ```sh
-west build -b native_sim/native/64 ~/repos/Drone/fc/tests/mixer -d /tmp/drone_mixer_test --pristine
-/tmp/drone_mixer_test/mixer/zephyr/zephyr.exe
+fc/scripts/run_tests.sh                  # alla sviter
+fc/scripts/run_tests.sh -s drone.fc.pid  # en svit
 ```
+
+- `tests/mixer/`: mixern (invers, tecken, desaturering).
+- `tests/commander/`: arm-villkor, takeoff/landning, varje failsafe
+  (timeout, glapp, NaN, lutning), att failsafe låser sig och att
+  uppdraget aldrig armar om. Mutationskontrollerade som PID:en.
+- `tests/pid/`: PID:en (P/I/D var för sig, anti-windup, D på mätvärdet,
+  D-filter, skydd mot NaN, dt ≤ 0 och glapp). Den innehåller också ett
+  closed-loop-test av rate-loopen mot en modell med drönarens tröghet,
+  motorfördröjning och ett störmoment.
+
+Testerna är kontrollerade med mutationer: varje skydd i `pid.cpp` som
+tas bort får minst ett test att fallera.
+
+Obs: `zassert_within(a, ...)` utvärderar `a` två gånger. Anropa aldrig
+något med sidoeffekter (t.ex. `update()`) inuti det. Använd `assert_near`
+i `tests/pid/src/main.cpp`.
+
+Coverage (gcovr, HTML-rapport i `/tmp/drone_twister_cov/coverage/`):
+
+```sh
+TWISTER_OUT=/tmp/drone_twister_cov fc/scripts/run_tests.sh --coverage --coverage-tool gcovr --coverage-basedir ~/repos/Drone/fc
+```
+
+Senast (2026-10-02): 100 % av raderna och 95 % av grenarna i `src/`. Det
+som saknas är avrundningsskydd som inte går att nå och grenar som
+sanitizern lägger in.
+
+### Integrationstester
+
+`run_integration.sh` bygger den riktiga FC-binären med ASan, UBSan och
+`-fsanitize=float-cast-overflow` och kör sedan alla pytest-tester i
+`../sim/tests` mot den. Testet spelar sim och kontrollerar varje paket:
+lockstep 1:1, giltig duty i [0, 1], att ogiltiga paket (NaN/inf/för
+stora värden) kastas och att FC:n klarar extrem men giltig data. Ett
+sanitizer-fynd i FC-loggen räknas som fel. Portarna 5601/5602 måste vara
+lediga.
+
+```sh
+fc/scripts/run_integration.sh
+```
+
+Allt på en gång (ca 30 s): `fc/scripts/run_tests.sh && fc/scripts/run_integration.sh`.
 
 Motortest mot Isaac verifierar att mixern, rotorlayouten och tecknen
 stämmer i hela kedjan. FC:n ger korta pulser av roll-, pitch- och
@@ -103,8 +178,27 @@ respektive gyroaxel och nära 0 på de andra. Verifierat 2026-10-01:
 fördröjning. Thrust-steget ger positiv vz, men storleken går inte att lita
 på eftersom drönaren har roterat av de tidigare pulserna.
 
+## Flyglägen och failsafe
+
+Med `CONFIG_DRONE_AUTO_MISSION` (default på) armar FC:n 1 s efter första
+samplet, begär takeoff efter 1 s på tomgång, svävar i 5 s och landar.
+Uppdraget körs en gång. Lägesbyten loggas (`läge IDLE -> TAKEOFF`).
+
+Failsafe stänger av motorerna och låser sig tills sensorerna varit friska
+i 1 s. Därefter krävs en ny arm, och uppdraget armar inte om. Utlösare:
+
+- Inget state på `CONFIG_DRONE_SENSOR_TIMEOUT_MS` (500 ms väggklocka).
+  Control-tråden skickar då duty 0 själv, utan att vänta på nästa sample.
+- Glapp över 50 ms i sim-tid mellan giltiga sampel (kastade/tappade paket).
+- NaN/inf i state-estimatet.
+- Lutning över 60° i mer än 0,2 s.
+
+När motorerna inte är armerade går mixer-tråden förbi mixern och skriver
+duty 0. Motortestet (`mixer_test.conf`) går förbi commandern.
+
 ## Nästa steg (fas 1)
 
-1. Control: kaskad-PID (rate → attityd → höjd) mot en hover-setpoint, med
-   dt från `state.timestamp_us` (sim-tid).
+1. Control: kaskad-PID (rate → attityd → höjd) i `run_commander()` när
+   `control_active`, mot `altitude_setpoint_m`, med dt från
+   `state.timestamp_us` (sim-tid).
 2. Estimator: komplementärfilter på accel/gyro, som ersätter ground truth.
