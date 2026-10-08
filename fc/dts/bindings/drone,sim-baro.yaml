@@ -1,0 +1,16 @@
+description: |
+  Simulerad barometer som tar emot tryck från Isaac Lab-bryggan (../sim/)
+  över UDP och exponerar det som SENSOR_CHAN_PRESS (kPa), som en riktig
+  barometer. Sim-tiden för samplet finns som extra kanal, se
+  include/drone/sim_imu.h. sample_fetch ger -ENODATA när inget nytt
+  sampel har kommit.
+
+compatible: "drone,sim-baro"
+
+include: [sensor-device.yaml]
+
+properties:
+  port:
+    type: int
+    required: true
+    description: Lokal UDP-port att ta emot barometerdata på.

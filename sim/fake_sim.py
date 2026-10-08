@@ -16,7 +16,7 @@ import argparse
 import math
 import time
 
-from bridge import DEFAULT_CMD_PORT, DEFAULT_STATE_PORT, Lockstep, SimBridge
+from bridge import DEFAULT_CMD_PORT, DEFAULT_STATE_PORT, Barometer, Lockstep, SimBridge
 
 GRAVITY = 9.81
 THRUST_MIN_N, THRUST_MAX_N = 0.1, 10.0  # ARL_ROBOT_1_THRUSTER.thrust_range
@@ -31,11 +31,14 @@ parser.add_argument("--mass", type=float, default=1.24, help="kg (ARL-Robot-1)")
 parser.add_argument("--duration", type=float, default=0.0, help="sim-sekunder att köra (0 = för evigt)")
 parser.add_argument("--lockstep-timeout", type=float, default=0.5, help="sekunder att vänta på FC per steg")
 parser.add_argument("--no-wait-for-fc", action="store_true", help="börja stega direkt, utan att vänta in FC:n")
+parser.add_argument("--baro-sigma", type=float, default=0.5, help="barometerns brus i meter (vitt, 25 Hz)")
+parser.add_argument("--baro-drift", type=float, default=0.3, help="barometerns drift i meter (standardavvikelse)")
 parser.add_argument("--realtime", action="store_true", help="sov så att sim-tid följer väggklockan")
 args = parser.parse_args()
 
 bridge = SimBridge(cmd_port=args.cmd_port, state_port=args.state_port)
 lockstep = Lockstep(bridge, args.lockstep_timeout)
+barometer = Barometer(noise_sigma_m=args.baro_sigma, drift_sigma_m=args.baro_drift)
 
 z = vz = 0.0
 motor_thrust = [THRUST_MIN_N] * 4
@@ -48,6 +51,9 @@ print(f"[fake_sim] skickar state till :{args.state_port}, lyssnar på motor-duty
 
 
 def send_state(az: float):
+    pressure_pa = barometer.sample(sim_time_us, z)
+    if pressure_pa is not None:
+        bridge.send_baro(sim_time_us, pressure_pa)
     # Accelerometern mäter specifik kraft: a - g, med g = (0, 0, -GRAVITY).
     bridge.send_state(sim_time_us, (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, az + GRAVITY),
                       (0.0, 0.0, z), (0.0, 0.0, vz))
@@ -65,6 +71,7 @@ while not args.duration or sim_time_us < args.duration * 1e6:
     target = [THRUST_MIN_N + d * (THRUST_MAX_N - THRUST_MIN_N) for d in duty]
 
     h = args.dt / MOTOR_SUBSTEPS
+    vz_before = vz
     for _ in range(MOTOR_SUBSTEPS):
         for i in range(4):
             tau = TAU_UP_S if target[i] > motor_thrust[i] else TAU_DOWN_S
@@ -76,11 +83,13 @@ while not args.duration or sim_time_us < args.duration * 1e6:
         z += vz * h
         if z <= 0.0:  # marken
             z, vz = 0.0, max(vz, 0.0)
-            az = max(az, 0.0)
     sim_time_us += dt_us
     step += 1
 
-    send_state(az)
+    # Accelerometern: stegets medelacceleration, så att den stämmer med
+    # hastighetsändringen. Då kommer även stöten vid touchdown med (vz nollas
+    # av marken inom ett delsteg), som på en riktig accelerometer.
+    send_state((vz - vz_before) / args.dt)
     lockstep.wait()
 
     if step % 100 == 0:

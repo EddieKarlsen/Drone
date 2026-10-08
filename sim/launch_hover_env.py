@@ -26,7 +26,7 @@ USD-modellen streamas från NVIDIAs publika cloud-Nucleus första gången
 
 import argparse
 
-from bridge import DEFAULT_CMD_PORT, DEFAULT_STATE_PORT, Lockstep, SimBridge
+from bridge import DEFAULT_CMD_PORT, DEFAULT_STATE_PORT, Barometer, Lockstep, SimBridge
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description="Drone hover-loop (fas 1)")
@@ -42,6 +42,8 @@ parser.add_argument("--spawn-height", type=float, default=0.3, help="Starthöjd 
 parser.add_argument(
     "--zero-g", action="store_true", help="Stäng av gravitationen (för FC:ns motortest, CONFIG_DRONE_MIXER_TEST)"
 )
+parser.add_argument("--baro-sigma", type=float, default=0.5, help="Barometerns brus i meter (vitt, 25 Hz)")
+parser.add_argument("--baro-drift", type=float, default=0.3, help="Barometerns drift i meter (standardavvikelse)")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 
@@ -87,6 +89,7 @@ sim.reset()
 thrust_min, thrust_max = thruster_cfg.thrust_range
 bridge = SimBridge(cmd_port=args.cmd_port, state_port=args.state_port)
 lockstep = Lockstep(bridge, args.lockstep_timeout)
+barometer = Barometer(noise_sigma_m=args.baro_sigma, drift_sigma_m=args.baro_drift)
 # Motor-index i FC:ns duty-paket = index i den här listan.
 print(f"[bridge] thruster-ordning: {robot.thruster_names}", flush=True)
 # Massa och tröghet behövs för att dimensionera PID:en (hover-thrust = m·g).
@@ -142,6 +145,10 @@ try:
             vel_w = (data.root_pos_w - prev_pos_w) / sim_dt
         prev_quat_w = quat_w.clone()
         prev_pos_w = data.root_pos_w.clone()
+        # Barometern före state-paketet, så att FC:n har den när steget körs.
+        pressure_pa = barometer.sample(sim_time_us, data.root_pos_w[0, 2].item())
+        if pressure_pa is not None:
+            bridge.send_baro(sim_time_us, pressure_pa)
         bridge.send_state(
             sim_time_us,
             quat_xyzw=(*to_list(quat_w[:, 1:]), quat_w[0, 0].item()),

@@ -66,11 +66,9 @@ void AttitudeFilter::update(const float accel[3], const float gyro[3], float dt_
         align_left_s_ -= dt_s;
     }
     if (accel_usable) {
-        const float x = q_[0], y = q_[1], z = q_[2], w = q_[3];
-        // Gravitationens upp-riktning i kroppsramen enligt skattningen:
-        // tredje raden i R(q), dvs R(q)ᵀ·(0, 0, 1).
-        const float v[3] = {2.0f * (x * z - w * y), 2.0f * (y * z + w * x),
-                            w * w - x * x - y * y + z * z};
+        // Gravitationens upp-riktning i kroppsramen enligt skattningen.
+        float v[3];
+        world_up_in_body(q_, v);
         const float ah[3] = {accel[0] / a_norm, accel[1] / a_norm, accel[2] / a_norm};
         const float e[3] = {ah[1] * v[2] - ah[2] * v[1], ah[2] * v[0] - ah[0] * v[2],
                             ah[0] * v[1] - ah[1] * v[0]};

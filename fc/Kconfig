@@ -21,6 +21,24 @@ config DRONE_SIM_IMU_THREAD_STACK_SIZE
 
 endif
 
+config DRONE_SIM_BARO
+	bool "Simulerad barometer över UDP (Isaac Lab-bryggan)"
+	default y
+	depends on DT_HAS_DRONE_SIM_BARO_ENABLED
+	depends on SENSOR && NET_SOCKETS
+
+if DRONE_SIM_BARO
+
+config DRONE_SIM_BARO_THREAD_PRIORITY
+	int "Prioritet för sim-barometerns mottagartråd"
+	default 2
+
+config DRONE_SIM_BARO_THREAD_STACK_SIZE
+	int "Stackstorlek för sim-barometerns mottagartråd"
+	default 1024
+
+endif
+
 config DRONE_SIM_PWM
 	bool "Simulerad PWM över UDP (Isaac Lab-bryggan)"
 	default y

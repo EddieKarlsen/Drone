@@ -66,6 +66,11 @@ class Sim:
         self.bridge._cmd_sock.close()
         self.bridge._state_sock.close()
 
+    def send_baro(self, altitude_m=0.0, pressure_pa=None):
+        """Ett barometersampel med samma tidsstämpel som nästa state-paket."""
+        p = bridge.altitude_to_pressure(altitude_m) if pressure_pa is None else pressure_pa
+        self.bridge.send_baro(self.t_us + DT_US, p)
+
     def send(self, quat=(0.0, 0.0, 0.0, 1.0), gyro=(0.0, 0.0, 0.0), accel=(0.0, 0.0, 9.81),
              pos=(0.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), dt_us=DT_US):
         self.t_us += dt_us
@@ -285,3 +290,76 @@ def test_mission_flies_against_fake_sim(fc):
     for alt, sp in hover[1:]:
         assert abs(alt - sp) < 50, hover
     assert sp == 1000
+
+
+# --- Höjdfiltret i skuggläge ---------------------------------------------------
+#
+# Filtret körs på accelerometer + barometer och loggar felet mot facit en
+# gång per sekund. Regleringen får fortfarande höjden från facit.
+
+SHADOW_RE = re.compile(r"höjdfilter \(skugga\): h=(-?\d+) mm \(facit (-?\d+)\), max fel h (-?\d+) mm, "
+                       r"vz (-?\d+) mm/s, accelbias (-?\d+) mm/s², kastade (\d+)")
+
+
+def test_altitude_shadow_waits_without_baro(fc, sim):
+    for _ in range(150):
+        assert_valid_duty(sim.step())
+    log = fc.log()
+    assert "höjdfilter (skugga): väntar på barometer" in log, log
+    assert not SHADOW_RE.search(log)
+
+
+def test_altitude_shadow_tracks_baro(fc, sim):
+    for i in range(300):
+        if i % 4 == 0:
+            sim.send_baro(altitude_m=2.0)
+        assert_valid_duty(sim.step(pos=(0.0, 0.0, 2.0)))
+    lines = SHADOW_RE.findall(fc.log())
+    assert len(lines) >= 2, fc.log()
+    h, truth, *_ = (int(v) for v in lines[-1])
+    assert truth == 2000
+    assert abs(h - truth) < 20, lines
+
+
+# NaN och orimligt tryck kastas av drivrutinen och når aldrig filtret.
+@pytest.mark.parametrize("pressure", [math.nan, math.inf, 0.0, 1e9], ids=["nan", "inf", "zero", "huge"])
+def test_invalid_baro_is_dropped(fc, sim, pressure):
+    for i in range(150):
+        if i % 4 == 0:
+            sim.send_baro(pressure_pa=pressure)
+        assert_valid_duty(sim.step())
+    log = fc.log()
+    assert "ogiltigt barometerpaket kastat" in log, log
+    assert "höjdfilter (skugga): väntar på barometer" in log
+
+
+def test_wrong_size_baro_packet_is_ignored(fc, sim):
+    sim.bridge._state_sock.sendto(b"\x00" * 7, sim.bridge._baro_addr)
+    for _ in range(20):
+        assert_valid_duty(sim.step())
+    assert "fel paketstorlek 7, förväntade 12" in fc.log()
+
+
+# Hela uppdraget mot fake_sim.py, med och utan barometerbrus. Utan brus ska
+# skattningen följa facit på några mm genom takeoff, hover och touchdown
+# (fel i prediktionen eller inkopplingen syns här). Med σ = 0,5 m och drift
+# är gränserna ca 4σ av den teoretiska spridningen (σ_h ≈ 12 cm, σ_v ≈ 8
+# cm/s, se fc/src/altitude.hpp), eftersom loggen visar största felet per
+# sekund.
+@pytest.mark.parametrize("baro_args, max_h_mm, max_vz_mm_s", [
+    (["--baro-sigma", "0", "--baro-drift", "0"], 20, 20),
+    ([], 450, 300),
+], ids=["noise-free", "noisy"])
+def test_altitude_shadow_during_mission(fc, baro_args, max_h_mm, max_vz_mm_s):
+    out = subprocess.run([sys.executable, str(SIM_DIR / "fake_sim.py"), "--duration", "17", *baro_args],
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    log = fc.log()
+    assert "läge LAND -> DISARMED" in log, log
+    lines = [tuple(int(v) for v in m) for m in SHADOW_RE.findall(log)]
+    assert len(lines) >= 14, log
+    # Första raden kan täcka initieringen (medelvärdet av 1 s barometer).
+    for h, truth, max_err_h, max_err_vz, bias, rejected in lines[1:]:
+        assert max_err_h < max_h_mm, lines
+        assert max_err_vz < max_vz_mm_s, lines
+        assert rejected == 0, lines

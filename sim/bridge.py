@@ -15,6 +15,11 @@ Wire-protokoll (little-endian):
     float  pos[3]            position i världsramen, m
     float  vel[3]            hastighet i världsramen, m/s
 
+  sim -> FC, port 5603, 12 byte, 25 Hz. Tas emot av drone,sim-baro
+  (fc/drivers/sim_baro.c):
+    uint64 timestamp_us      sim-tid
+    float  pressure_pa       statiskt tryck, Pa (se Barometer)
+
   FC -> sim, port 5602. Skickas av drone,sim-pwm (fc/drivers/sim_pwm.c):
     float  duty[4]           0..1 per motor, i robotens thruster-ordning
 
@@ -23,9 +28,13 @@ Ramar: världen är Isaac Sims Z-upp, kroppsramen är robotens egen.
 Lockstep: FC:n svarar med exakt ett motorpaket per state-paket (hela
 pipelinen drivs av IMU:ns DRDY). Sim:en kan därför vänta på svaret innan
 nästa fysiksteg, så att FC och fysik inte glider isär oavsett hur fort
-sim:en råkar gå. Se `SimBridge.wait_for_motor_duty`.
+sim:en råkar gå. Se `SimBridge.wait_for_motor_duty`. Barometern ingår inte
+i lockstep: den skickas före state-paketet i samma steg, och FC:n läser
+den när den finns.
 """
 
+import math
+import random
 import select
 import socket
 import struct
@@ -38,8 +47,61 @@ NUM_MOTORS = 4
 MOTOR_CMD_FMT = f"<{NUM_MOTORS}f"
 MOTOR_CMD_SIZE = struct.calcsize(MOTOR_CMD_FMT)
 
+BARO_FMT = "<Qf"
+BARO_SIZE = struct.calcsize(BARO_FMT)
+assert BARO_SIZE == 12
+
 DEFAULT_STATE_PORT = 5601
 DEFAULT_CMD_PORT = 5602
+DEFAULT_BARO_PORT = 5603
+
+# Standardatmosfären (ISA) under 11 km. FC:n räknar tillbaka med samma
+# formel (pressure_to_altitude i fc/src/altitude.hpp).
+SEA_LEVEL_PA = 101325.0
+_ISA_SCALE_M = 44330.77
+_ISA_EXP = 0.190263
+
+
+def altitude_to_pressure(altitude_m: float) -> float:
+    return SEA_LEVEL_PA * (1.0 - altitude_m / _ISA_SCALE_M) ** (1.0 / _ISA_EXP)
+
+
+def pressure_to_altitude(pressure_pa: float) -> float:
+    return _ISA_SCALE_M * (1.0 - (pressure_pa / SEA_LEVEL_PA) ** _ISA_EXP)
+
+
+class Barometer:
+    """Simulerad barometer: sann höjd + vitt brus + långsam drift, som tryck.
+
+    Driften är en första ordningens Gauss–Markov-process (stationär
+    standardavvikelse drift_sigma_m, tidskonstant drift_tau_s), som
+    temperatur- och väderdrift i en riktig sensor. Fast seed, så att
+    körningar och tester är reproducerbara.
+    """
+
+    def __init__(self, rate_hz: float = 25.0, noise_sigma_m: float = 0.5, drift_sigma_m: float = 0.3,
+                 drift_tau_s: float = 300.0, seed: int = 1):
+        self.period_us = int(round(1e6 / rate_hz))
+        self.noise_sigma_m = noise_sigma_m
+        self.drift_sigma_m = drift_sigma_m
+        self.drift_tau_s = drift_tau_s
+        self.drift_m = 0.0
+        self._rng = random.Random(seed)
+        self._next_us = None
+        self._last_us = None
+
+    def sample(self, timestamp_us: int, altitude_m: float) -> float | None:
+        """Tryck i Pa om ett sampel är dags vid timestamp_us, annars None."""
+        if self._next_us is not None and timestamp_us < self._next_us:
+            return None
+        if self._last_us is not None and self.drift_tau_s > 0.0:
+            dt = (timestamp_us - self._last_us) * 1e-6
+            a = math.exp(-dt / self.drift_tau_s)
+            self.drift_m = a * self.drift_m + self.drift_sigma_m * math.sqrt(1.0 - a * a) * self._rng.gauss(0.0, 1.0)
+        self._last_us = timestamp_us
+        self._next_us = timestamp_us + self.period_us
+        measured = altitude_m + self.drift_m + self.noise_sigma_m * self._rng.gauss(0.0, 1.0)
+        return altitude_to_pressure(measured)
 
 
 class SimBridge:
@@ -51,12 +113,13 @@ class SimBridge:
     """
 
     def __init__(self, cmd_port: int = DEFAULT_CMD_PORT, state_port: int = DEFAULT_STATE_PORT,
-                 host: str = "127.0.0.1"):
+                 host: str = "127.0.0.1", baro_port: int = DEFAULT_BARO_PORT):
         self._cmd_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._cmd_sock.setblocking(False)
         self._cmd_sock.bind((host, cmd_port))
         self._state_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._state_addr = (host, state_port)
+        self._baro_addr = (host, baro_port)
         self._last_duty = [0.0] * NUM_MOTORS
         self.connected = False
         self.cmd_packets = 0
@@ -92,6 +155,13 @@ class SimBridge:
             self._state_sock.sendto(packet, self._state_addr)
         except OSError:
             pass  # ingen lyssnare uppkopplad än -- ok, best-effort
+
+    def send_baro(self, timestamp_us: int, pressure_pa: float):
+        packet = struct.pack(BARO_FMT, timestamp_us, pressure_pa)
+        try:
+            self._state_sock.sendto(packet, self._baro_addr)
+        except OSError:
+            pass
 
 
 class Lockstep:

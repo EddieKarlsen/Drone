@@ -27,4 +27,14 @@ inline void quat_to_euler(const float q[4], float rpy[3])
     rpy[2] = atan2f(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
 }
 
+// Världens upp-axel uttryckt i kroppsramen: tredje raden i R(q), dvs
+// R(q)ᵀ·(0, 0, 1). Världens z-komponent av en kroppsvektor u är up · u.
+inline void world_up_in_body(const float q[4], float up[3])
+{
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    up[0] = 2.0f * (x * z - w * y);
+    up[1] = 2.0f * (y * z + w * x);
+    up[2] = w * w - x * x - y * y + z * z;
+}
+
 #endif /* DRONE_FC_STATE_HPP_ */

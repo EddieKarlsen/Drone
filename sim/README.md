@@ -14,8 +14,9 @@ python3 sim/fake_sim.py --duration 5
 
 ## Filer
 
-- `bridge.py`: wire-protokollet (state 72 byte ut, 4x float duty in) och
-  lockstep. Inga Isaac-beroenden.
+- `bridge.py`: wire-protokollet (state 72 byte ut, barometer 12 byte ut,
+  4x float duty in), lockstep och barometermodellen (`Barometer`). Inga
+  Isaac-beroenden.
 - `launch_hover_env.py`: Isaac Lab-scenen med ARL-Robot-1.
 - `fake_sim.py`: vertikal punktmassa med ARL-robotens massa och Isaacs
   motorfördröjning. Räcker för att flyga höjdloopen och uppdraget
@@ -34,8 +35,15 @@ cloud-Nucleus, så internet krävs då.
 ~/ISAC/.venv/bin/python3 sim/launch_hover_env.py                             # med fönster
 ```
 
-Övriga flaggor: `--spawn-height <m>` (default 0,3) och `--zero-g`
-(gravitationen avstängd, används av FC:ns motortest).
+Övriga flaggor: `--spawn-height <m>` (default 0,3), `--zero-g`
+(gravitationen avstängd, används av FC:ns motortest), `--baro-sigma <m>`
+(barometerbrus, default 0,5) och `--baro-drift <m>` (default 0,3). De två
+sista finns även i `fake_sim.py`.
+
+**Barometern** (`bridge.Barometer`): sann höjd plus vitt brus och en
+långsam drift (Gauss–Markov, τ = 300 s), 25 Hz, omräknad till tryck med
+standardatmosfären. Skickas på port 5603 före state-paketet i samma steg,
+och ingår inte i lockstep. Fast seed, så körningarna är reproducerbara.
 
 `simulation_app.close()` hänger i `close_stage()` (100 % CPU, Isaac Sim 5.1),
 så skriptet avslutar med `skip_cleanup=True`.

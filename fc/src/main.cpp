@@ -10,6 +10,7 @@
 #include <drone/sim_imu.h>
 
 #include "airframe.hpp"
+#include "altitude.hpp"
 #include "commander.hpp"
 #include "estimator.hpp"
 #include "flight_control.hpp"
@@ -25,6 +26,7 @@ constexpr uint32_t kSensorTimeoutMs = 1000;  // logga om sim:en tystnar
 constexpr int64_t kLogPeriodUs = 1000000;    // statuslogg 1 Hz (sim-tid)
 
 const struct device *const imu = DEVICE_DT_GET(DT_ALIAS(imu0));
+const struct device *const baro = DEVICE_DT_GET(DT_ALIAS(baro0));
 
 // Motor 0..3 i samma ordning som sim:ens thruster_names, se overlay.
 #define MOTOR_PWM_SPEC(node_id, prop, idx) PWM_DT_SPEC_GET_BY_IDX(node_id, idx),
@@ -38,8 +40,8 @@ struct ImuSample {
     int64_t timestamp_us;
 };
 
-// Ground truth från sim — finns bara i simulering. Estimatorn använder
-// den tills komplementärfiltret finns (PROJECT_GOALS.md fas 1).
+// Ground truth från sim — finns bara i simulering. Estimatorn tar höjd och
+// hastighet härifrån, och jämför sina filter mot den.
 struct GroundTruth {
     float quat[4];  // x, y, z, w
     float pos_m[3];
@@ -136,23 +138,60 @@ void sensor_thread_fn(void *, void *, void *)
 }
 
 estimator::AttitudeFilter attitude_filter{estimator::Config{}};
+estimator::AltitudeFilter altitude_filter{estimator::AltitudeConfig{}};
+
+// Ett nytt barometersampel, om det finns. Barometern går långsammare än
+// IMU:n och sample_fetch ger -ENODATA när inget nytt har kommit.
+bool read_baro(float &pressure_pa, int64_t &timestamp_us)
+{
+    if (sensor_sample_fetch(baro) != 0) {
+        return false;
+    }
+    struct sensor_value p, t;
+    if (sensor_channel_get(baro, SENSOR_CHAN_PRESS, &p) != 0 ||
+        sensor_channel_get(baro, static_cast<sensor_channel>(SENSOR_CHAN_SIM_TIME), &t) != 0) {
+        return false;
+    }
+    pressure_pa = float(sensor_value_to_double(&p) * 1000.0);  // kPa -> Pa
+    timestamp_us = int64_t(t.val1) * 1000000 + t.val2;
+    return true;
+}
 
 // Attityd och rates från komplementärfiltret på gyro och accelerometer
-// (estimator.hpp). Höjd och hastighet tas fortfarande från sim:ens ground
-// truth (på hårdvara: barometer, GPS/optiskt flöde). Med
-// CONFIG_DRONE_ATTITUDE_GROUND_TRUTH används facit även för attityden.
+// (estimator.hpp). Med CONFIG_DRONE_ATTITUDE_GROUND_TRUTH används facit även
+// för attityden.
+//
+// Höjdfiltret (altitude.hpp) går i skuggläge: det körs på accelerometern,
+// attitydskattningen och barometern, och loggar felet mot facit, men
+// regleringen får fortfarande höjd och vz från facit tills filtret är
+// verifierat i Isaac.
 void estimator_thread_fn(void *, void *, void *)
 {
     SensorFrame frame;
     int64_t last_us = 0;
     int64_t last_log_us = -kLogPeriodUs;
     float max_err_rad = 0.0f;
+    float max_alt_err_m = 0.0f;
+    float max_vz_err_m_s = 0.0f;
+    const bool have_baro = device_is_ready(baro);
+    if (!have_baro) {
+        LOG_ERR("barometer %s inte redo, höjdfiltret körs inte", baro->name);
+    }
     while (true) {
         if (k_msgq_get(&sensor_msgq, &frame, K_FOREVER) == 0) {
             const float dt_s =
                 attitude_filter.initialized() ? float(frame.imu.timestamp_us - last_us) * 1e-6f : 0.0f;
             last_us = frame.imu.timestamp_us;
             attitude_filter.update(frame.imu.accel, frame.imu.gyro, dt_s);
+
+            // Prediktera fram till det här samplet, korrigera sedan med
+            // barometern. Initieras först när attityden finns.
+            altitude_filter.predict(frame.imu.accel, attitude_filter.quat(), dt_s);
+            float pressure_pa;
+            int64_t baro_us;
+            if (have_baro && attitude_filter.initialized() && read_baro(pressure_pa, baro_us)) {
+                altitude_filter.correct(estimator::pressure_to_altitude(pressure_pa), baro_us);
+            }
 
             float truth_rpy[3];
             quat_to_euler(frame.truth.quat, truth_rpy);
@@ -174,6 +213,12 @@ void estimator_thread_fn(void *, void *, void *)
             attitude_filter.euler(est_rpy);
             max_err_rad = fmaxf(max_err_rad, fmaxf(fabsf(est_rpy[0] - truth_rpy[0]),
                                                    fabsf(est_rpy[1] - truth_rpy[1])));
+            if (altitude_filter.initialized()) {
+                max_alt_err_m = fmaxf(max_alt_err_m,
+                                      fabsf(altitude_filter.altitude() - frame.truth.pos_m[2]));
+                max_vz_err_m_s = fmaxf(max_vz_err_m_s,
+                                       fabsf(altitude_filter.climb_rate() - frame.truth.vel_m_s[2]));
+            }
             if (frame.imu.timestamp_us - last_log_us >= kLogPeriodUs) {
                 last_log_us = frame.imu.timestamp_us;
                 const float *b = attitude_filter.gyro_bias();
@@ -183,6 +228,19 @@ void estimator_thread_fn(void *, void *, void *)
                         log_int(control::wrap_pi(est_rpy[2] - truth_rpy[2]) * 1000),
                         log_int(b[0] * 1000), log_int(b[1] * 1000), log_int(b[2] * 1000));
                 max_err_rad = 0.0f;
+                if (altitude_filter.initialized()) {
+                    LOG_INF("höjdfilter (skugga): h=%d mm (facit %d), max fel h %d mm, "
+                            "vz %d mm/s, accelbias %d mm/s², kastade %u",
+                            log_int(altitude_filter.altitude() * 1000),
+                            log_int(frame.truth.pos_m[2] * 1000), log_int(max_alt_err_m * 1000),
+                            log_int(max_vz_err_m_s * 1000),
+                            log_int(altitude_filter.accel_bias() * 1000),
+                            altitude_filter.rejected());
+                } else {
+                    LOG_INF("höjdfilter (skugga): väntar på barometer");
+                }
+                max_alt_err_m = 0.0f;
+                max_vz_err_m_s = 0.0f;
             }
 
             state.altitude_m = frame.truth.pos_m[2];

@@ -13,7 +13,7 @@ enum sim_imu_channel {
 	SENSOR_CHAN_SIM_POS_XYZ = SENSOR_CHAN_PRIV_START,
 	/** Ground-truth hastighet i världsramen (x/y/z, m/s). */
 	SENSOR_CHAN_SIM_VEL_XYZ,
-	/** Sim-tid för samplet (val1 = s, val2 = µs). */
+	/** Sim-tid för samplet (val1 = s, val2 = µs). Även drone,sim-baro. */
 	SENSOR_CHAN_SIM_TIME,
 };
 

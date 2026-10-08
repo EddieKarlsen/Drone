@@ -17,7 +17,9 @@ Höjdfel i hover under 2 mm efter insvängningen, skattningsfel roll/pitch
 
 Attityden skattas från gyro och accelerometer. Höjd och horisontell
 hastighet kommer fortfarande från sim:ens ground truth (på hårdvara:
-barometer och GPS/optiskt flöde).
+barometer och GPS/optiskt flöde). Höjdfiltret (accelerometer +
+barometer) körs i skuggläge: det loggar sitt fel mot facit en gång per
+sekund (`höjdfilter (skugga): ...`), men regleringen använder det inte än.
 
 ## Bygga och köra
 
@@ -86,7 +88,12 @@ multilib och är verifierad fungerande.
   i luften) står i headern. `CONFIG_DRONE_ATTITUDE_GROUND_TRUTH` tar
   attityden från facit i stället, för felsökning. Estimator-tråden loggar
   skattningsfelet mot facit en gång per sekund.
-- `src/state.hpp`: `StateEstimate` och `quat_to_euler`.
+- `src/altitude.hpp/.cpp`: komplementärfilter av tredje ordningen för
+  höjd, vz och accelerometerbias (accelerometer + barometer), med
+  innovationsgrind och återställning efter glapp. Gains och brusanalys
+  står i headern. Initieras från medelvärdet av 1 s barometer. Körs i
+  skuggläge i estimator-tråden.
+- `src/state.hpp`: `StateEstimate`, `quat_to_euler` och `world_up_in_body`.
 - `src/commander.hpp/.cpp`: flyglägen (DISARMED, IDLE, TAKEOFF, HOVER,
   LAND, FAILSAFE), failsafe och fas 1-uppdraget. Diagram och regler står
   överst i headern. Ren C++.
@@ -101,6 +108,9 @@ multilib och är verifierad fungerande.
 - `drivers/sim_imu.c` (`drone,sim-imu`): tar emot sim-state över UDP.
   Ger accel/gyro/attityd via standardkanaler och ground truth via extra
   kanaler i `include/drone/sim_imu.h`.
+- `drivers/sim_baro.c` (`drone,sim-baro`): tar emot tryck över UDP
+  (25 Hz, utanför lockstep) och ger `SENSOR_CHAN_PRESS` i kPa. Ger
+  `-ENODATA` från `sample_fetch` när inget nytt sampel har kommit.
 - `drivers/sim_pwm.c` (`drone,sim-pwm`): skickar motor-duty
   (pulse/period) över UDP när sista kanalen skrivs.
 - `boards/native_sim_native_64.{overlay,conf}`: kopplar in sim-drivrutinerna
@@ -148,6 +158,10 @@ fc/scripts/run_tests.sh -s drone.fc.pid  # en svit
 - `tests/estimator/`: filtret (initiering, stöt vid start, snabb
   inriktning, gyro följer rotation, konvergens mot accelerometern,
   biasskattning och dess gräns, accel-grind, ogiltiga indata).
+- `tests/altitude/`: höjdfiltret (initiering, stigning utan eftersläpning,
+  rotation till världsramen, konvergens, biasskattning och dess gräns,
+  brus mot analysen, grind, återställningar, ogiltiga indata).
+  Mutationskontrollerat.
 - `tests/control/`: kaskaden (tecken, gränser, lutningskompensation,
   yaw-wrap, reset, NaN). Innehåller också ett closed-loop-test som flyger
   hela uppdraget genom den riktiga commandern, regulatorn och mixern mot
@@ -186,9 +200,10 @@ sanitizern lägger in.
 `-fsanitize=float-cast-overflow` och kör sedan alla pytest-tester i
 `../sim/tests` mot den. Testet spelar sim och kontrollerar varje paket:
 lockstep 1:1, giltig duty i [0, 1], att ogiltiga paket (NaN/inf/för
-stora värden) kastas och att FC:n klarar extrem men giltig data. Ett
-sanitizer-fynd i FC-loggen räknas som fel. Portarna 5601/5602 måste vara
-lediga.
+stora värden) kastas och att FC:n klarar extrem men giltig data. Höjdfiltret
+i skuggläge kontrolleras under hela uppdraget mot `fake_sim.py`, både utan
+barometerbrus (fel under 20 mm) och med σ = 0,5 m. Ett sanitizer-fynd i
+FC-loggen räknas som fel. Portarna 5601–5603 måste vara lediga.
 
 ```sh
 fc/scripts/run_integration.sh
