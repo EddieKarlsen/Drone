@@ -20,6 +20,9 @@ hastighet kommer fortfarande från sim:ens ground truth (på hårdvara:
 barometer och GPS/optiskt flöde). Höjdfiltret (accelerometer +
 barometer) körs i skuggläge: det loggar sitt fel mot facit en gång per
 sekund (`höjdfilter (skugga): ...`), men regleringen använder det inte än.
+Vilka sensorer drönarmodellen har (inga), varifrån varje storhet kommer och
+hur mycket skattningarna typiskt avviker från facit i Isaac står i
+`../sim/README.md`, "Sensorer".
 
 ## Bygga och köra
 
@@ -168,8 +171,12 @@ fc/scripts/run_tests.sh -s drone.fc.pid  # en svit
   en 6-DOF-modell med Isaacs motorfördröjning och störmoment. Det körs
   både nominellt och med en avvikande modell (+20 % massa, långsammare
   motorer, större störning), och båda fallen även med filtret i loopen
-  (modellens IMU med brus och, i det robusta fallet, gyrobias).
-- `tests/commander/`: arm-villkor, takeoff/landning, varje failsafe
+  (modellens IMU med brus och, i det robusta fallet, gyrobias). Tre
+  fall har även höjdfiltret i loopen (barometer brusfri, σ = 0,5 m, och
+  robust med drift), och skriver ut höjdskattningens fel och tiderna för
+  arm, landning, touchdown och disarm.
+- `tests/commander/`: arm-villkor, takeoff/landning och
+  landningsdetekteringen (oberoende av höjden, tål vz-brus), varje failsafe
   (timeout, glapp, NaN, lutning), att failsafe låser sig och att
   uppdraget aldrig armar om. Mutationskontrollerade som PID:en.
 - `tests/pid/`: PID:en (P/I/D var för sig, anti-windup, D på mätvärdet,
@@ -233,6 +240,15 @@ på eftersom drönaren har roterat av de tidigare pulserna.
 Med `CONFIG_DRONE_AUTO_MISSION` (default på) armar FC:n 1 s efter första
 samplet, begär takeoff efter 1 s på tomgång, svävar i 5 s och landar.
 Uppdraget körs en gång. Lägesbyten loggas (`läge IDLE -> TAKEOFF`).
+
+Landningen detekteras utan höjden, som PX4:s land detector: i LAND
+rampas börvärdet ner till 1 m under markhöjden, och drönaren räknas som
+landad när thrusten är under 60 % av hover och |vz| under 0,25 m/s i
+sammanlagt 1 s. Höjdskattningen från barometern är för osäker (±0,3 m)
+för ett höjdvillkor. Touchdown till disarm tar 1,5–2,5 s, eftersom
+regulatorn först ska trycka ner thrusten. Verifierat i Isaac 2026-10-08
+(höjd från facit): touchdown vid t ≈ 13,2 s, thrust 6,65 N en sekund
+senare och disarm efter ca 1,6 s, samma som i closed-loop-testet.
 
 Failsafe stänger av motorerna och låser sig tills sensorerna varit friska
 i 1 s. Därefter krävs en ny arm, och uppdraget armar inte om. Utlösare:

@@ -20,6 +20,8 @@ namespace {
 constexpr int64_t kDtUs = 10000;  // 100 Hz
 constexpr float kTol = 1e-4f;
 constexpr float kDeg = float(M_PI) / 180.0f;
+constexpr float kHoverN = 12.2f;   // m·g för ARL-Robot-1
+constexpr float kGroundN = 6.0f;   // regulatorn trycker ner drönaren mot marken
 
 // Matar commandern med sampel i 100 Hz.
 struct Rig {
@@ -29,11 +31,12 @@ struct Rig {
     float pitch = 0.0f;
     float alt = 0.0f;
     float vz = 0.0f;
+    float thrust = kHoverN;
 
     commander::Output step(int64_t dt_us = kDtUs)
     {
         t_us += dt_us;
-        return c.update({t_us, roll, pitch, alt, vz});
+        return c.update({t_us, roll, pitch, alt, vz, thrust});
     }
     commander::Output run(int64_t duration_us)
     {
@@ -103,6 +106,10 @@ ZTEST(commander, test_arm_refused_when_tilted_or_moving)
     r.vz = 0.5f;
     r.step();
     zassert_false(r.c.request(Command::kArm));
+    r.vz = 0.2f;  // inom vz-bruset med barometer
+    r.step();
+    zassert_true(r.c.request(Command::kArm));
+    zassert_true(r.c.request(Command::kDisarm));
     r.vz = 0.0f;
     r.step();
     zassert_true(r.c.request(Command::kArm));
@@ -160,12 +167,14 @@ ZTEST(commander, test_land_ramps_down_and_disarms)
 
     o = r.run(1000000);
     zassert_within(o.altitude_setpoint_m, 0.7f, 1e-3f, "0,3 m/s i 1 s");
-    o = r.run(5000000);
-    zassert_within(o.altitude_setpoint_m, -0.1f, kTol, "golv under marken");
-    zassert_equal(o.mode, Mode::kLand, "inte på marken än");
+    o = r.run(6000000);
+    zassert_within(o.altitude_setpoint_m, -1.0f, kTol, "golv en meter under marken");
+    zassert_equal(o.mode, Mode::kLand, "thrusten är fortfarande hover-thrust");
 
+    // Låg thrust men sjunker fortfarande: inte landad.
     r.alt = 0.02f;
     r.vz = -0.3f;
+    r.thrust = kGroundN;
     o = r.run(2000000);
     zassert_equal(o.mode, Mode::kLand, "rör sig fortfarande");
 
@@ -176,6 +185,120 @@ ZTEST(commander, test_land_ramps_down_and_disarms)
     zassert_equal(o.mode, Mode::kDisarmed);
     zassert_false(o.motors_armed);
     zassert_equal(r.c.fault(), Fault::kNone);
+}
+
+namespace {
+
+// Står på marken i LAND: vz 0, regulatorn har tryckt ner thrusten.
+Rig landing_rig()
+{
+    Rig r;
+    r.fly_to_hover();
+    zassert_true(r.c.request(Command::kLand));
+    r.alt = 0.0f;
+    r.vz = 0.0f;
+    return r;
+}
+
+}  // namespace
+
+// Stillastående i hover-thrust (t.ex. lutad mot ett hinder): inte landad.
+ZTEST(commander, test_not_landed_with_hover_thrust)
+{
+    Rig r = landing_rig();
+    r.run(5000000);
+    zassert_equal(r.c.mode(), Mode::kLand);
+}
+
+// Höjden spelar ingen roll: barometern kan visa ±0,3 m på marken.
+ZTEST(commander, test_landed_regardless_of_altitude)
+{
+    const float alts[] = {0.4f, -0.4f};
+    for (float a : alts) {
+        Rig r = landing_rig();
+        r.alt = a;
+        r.thrust = kGroundN;
+        r.run(1100000);
+        zassert_equal(r.c.mode(), Mode::kDisarmed, "alt %f", double(a));
+    }
+}
+
+// Enstaka brustoppar i vz (var tionde sampel) nollställer inte timern: de
+// drar bara av lika mycket som de tar, så det tar ca 1,25 s i stället för 1.
+ZTEST(commander, test_landed_tolerates_vz_noise)
+{
+    Rig r = landing_rig();
+    r.thrust = kGroundN;
+    for (int i = 0; i < 120; i++) {
+        r.vz = i % 10 == 0 ? 0.4f : 0.05f;
+        r.step();
+    }
+    zassert_equal(r.c.mode(), Mode::kLand, "1,2 s: inte än");
+    for (int i = 0; i < 10; i++) {
+        r.vz = 0.05f;
+        r.step();
+    }
+    zassert_equal(r.c.mode(), Mode::kDisarmed);
+}
+
+// Mest brus: timern kommer aldrig upp i 1 s.
+ZTEST(commander, test_not_landed_when_mostly_moving)
+{
+    Rig r = landing_rig();
+    r.thrust = kGroundN;
+    for (int i = 0; i < 1000; i++) {
+        r.vz = i % 2 == 0 ? 0.5f : 0.0f;
+        r.step();
+    }
+    zassert_equal(r.c.mode(), Mode::kLand);
+}
+
+// Timern startar om när LAND börjar: tid med låg thrust innan räknas inte.
+ZTEST(commander, test_landed_timer_starts_in_land)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.thrust = kGroundN;
+    r.vz = 0.0f;
+    r.run(2000000);
+    zassert_equal(r.c.mode(), Mode::kHover);
+    zassert_true(r.c.request(Command::kLand));
+    r.run(900000);
+    zassert_equal(r.c.mode(), Mode::kLand);
+    r.run(200000);
+    zassert_equal(r.c.mode(), Mode::kDisarmed);
+}
+
+// En andra landning börjar om timern: annars skulle den disarma direkt.
+ZTEST(commander, test_second_landing_needs_full_time)
+{
+    Rig r = landing_rig();
+    r.thrust = kGroundN;
+    r.run(1100000);
+    zassert_equal(r.c.mode(), Mode::kDisarmed);
+    r.thrust = kHoverN;
+    r.alt = 0.0f;
+    r.run(1100000);
+    zassert_true(r.c.request(Command::kArm));
+    zassert_true(r.c.request(Command::kTakeoff));
+    r.alt = 1.0f;
+    r.run(3000000);
+    zassert_equal(r.c.mode(), Mode::kHover);
+    zassert_true(r.c.request(Command::kLand));
+    r.thrust = kGroundN;
+    r.vz = 0.0f;
+    r.run(500000);
+    zassert_equal(r.c.mode(), Mode::kLand);
+}
+
+ZTEST(commander, test_nonfinite_thrust_triggers_failsafe)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.thrust = NAN;
+    r.step();
+    zassert_equal(r.c.mode(), Mode::kFailsafe);
+    zassert_equal(r.c.fault(), Fault::kSensorInvalid);
 }
 
 // Land mitt i stigningen: börvärdet ligger före drönaren och ska börja
@@ -342,6 +465,8 @@ int run_mission(Rig &r, Mission &m, int64_t duration_us)
         const commander::Output o = r.step();
         if (o.control_active) {
             r.alt = o.altitude_setpoint_m > 0.0f ? o.altitude_setpoint_m : 0.0f;
+            // På marken med börvärdet under: regulatorn trycker ner thrusten.
+            r.thrust = o.altitude_setpoint_m < 0.0f ? kGroundN : kHoverN;
         }
         Command cmd;
         if (m.step(r.t_us, r.c.mode(), cmd) && r.c.request(cmd) && cmd == Command::kArm) {

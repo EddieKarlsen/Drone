@@ -24,8 +24,19 @@
 // stället för att försöka landa.
 //
 // Disarm accepteras i alla lägen (nödstopp).
+//
+// Landningsdetektering: i LAND rampas höjdbörvärdet nedåt förbi marken, så
+// regulatorn begär hela tiden att sjunka. Landad = "begär nedåt men rör sig
+// inte": thrust under landed_max_thrust_n och |vz| under landed_speed_m_s,
+// sammanlagt landed_time_us (timern räknar upp när villkoret håller och ner
+// när det inte gör, så att enstaka brustoppar inte nollställer den).
+// Höjden används inte: med barometern är den skattade höjden över marken
+// osäker på ±0,3 m. I luften kan villkoret inte hålla i 1 s, eftersom låg
+// thrust ger en nedåtacceleration som snabbt tar vz över gränsen.
 
 #include <stdint.h>
+
+#include "airframe.hpp"
 
 namespace commander {
 
@@ -46,8 +57,11 @@ struct Config {
     int64_t max_tilt_time_us = 200000;
     int64_t sensor_gap_us = 50000;      // 5 steg à 100 Hz
     int64_t healthy_time_us = 1000000;  // friska sensorer innan arm/återställning
-    float landed_altitude_m = 0.05f;    // över markhöjden
-    float landed_speed_m_s = 0.1f;
+    // Börvärdets golv i LAND, under markhöjden vid arm. Större än felet i
+    // höjdskattningen, så att regulatorn alltid trycker ner drönaren.
+    float land_below_ground_m = 1.0f;
+    float landed_max_thrust_n = 0.6f * airframe::kMassKg * 9.81f;  // 60 % av hover
+    float landed_speed_m_s = 0.25f;  // ca 3σ av vz-bruset med barometer; även arm
     int64_t landed_time_us = 1000000;
 };
 
@@ -57,6 +71,7 @@ struct Sample {
     float pitch_rad;
     float altitude_m;
     float climb_rate_m_s;
+    float thrust_n;  // regulatorns senaste totala thrust (0 om inaktiv)
 };
 
 struct Output {
@@ -103,8 +118,7 @@ private:
     float setpoint_m_ = 0.0f;
     bool tilted_ = false;
     int64_t tilted_since_us_ = 0;
-    bool landed_ = false;
-    int64_t landed_since_us_ = 0;
+    int64_t landed_us_ = 0;  // landningstimern, se ovan
 };
 
 // Fas 1-uppdraget: arm -> takeoff -> hover -> land, en gång, styrt av

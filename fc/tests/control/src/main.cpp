@@ -8,6 +8,7 @@
 #pragma GCC diagnostic pop
 
 #include "airframe.hpp"
+#include "altitude.hpp"
 #include "commander.hpp"
 #include "estimator.hpp"
 #include "flight_control.hpp"
@@ -214,6 +215,10 @@ struct Quad {
     float tau_up_s = 0.08f;
     float disturbance_nm[3] = {0.02f, -0.015f, 0.01f};
     float acc_w[3] = {};  // verklig acceleration senaste delsteget (värld)
+    // Medelacceleration över senaste steget (värld), = Δv/dt. Det är vad
+    // IMU:n mäter: den tar även med stöten när marken stoppar drönaren
+    // inom ett delsteg, vilket acc_w (nollad i marken) inte gör.
+    float acc_step_w[3] = {};
 
     // IMU-fel: konstant gyrobias och vitt brus (standardavvikelse).
     float gyro_bias[3] = {};
@@ -221,12 +226,20 @@ struct Quad {
     float accel_noise = 0.05f;   // m/s²
     uint32_t rng = 12345u;
 
+    // Barometer: sann höjd + vitt brus + linjär drift, som höjd i m.
+    float baro_noise = 0.5f;      // m
+    float baro_drift_m_s = 0.0f;  // m/s
+
     void step(const float (&cmd)[airframe::kNumRotors], float dt)
     {
         constexpr int kSub = 10;
         const float h = dt / kSub;
+        const float v0[3] = {vel[0], vel[1], vel[2]};
         for (int k = 0; k < kSub; k++) {
             substep(cmd, h);
+        }
+        for (int a = 0; a < 3; a++) {
+            acc_step_w[a] = (vel[a] - v0[a]) / dt;
         }
     }
 
@@ -316,7 +329,7 @@ struct Quad {
     void imu(float gyro[3], float accel[3])
     {
         const float x = q[0], y = q[1], z = q[2], qw = q[3];
-        const float f[3] = {acc_w[0], acc_w[1], acc_w[2] + kG};
+        const float f[3] = {acc_step_w[0], acc_step_w[1], acc_step_w[2] + kG};
         const float col[3][3] = {
             {1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y + qw * z), 2.0f * (x * z - qw * y)},
             {2.0f * (x * y - qw * z), 1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z + qw * x)},
@@ -326,6 +339,11 @@ struct Quad {
             gyro[a] = w[a] + gyro_bias[a] + noise(gyro_noise);
             accel[a] = col[a][0] * f[0] + col[a][1] * f[1] + col[a][2] * f[2] + noise(accel_noise);
         }
+    }
+
+    float baro(int64_t t_us)
+    {
+        return pos[2] + baro_drift_m_s * float(t_us) * 1e-6f + noise(baro_noise);
     }
 
     StateEstimate estimate(int64_t t_us) const
@@ -353,22 +371,39 @@ struct FlightLog {
     float yaw_drift_rad = 0.0f;
     float drift_xy_m = 0.0f;
     float est_err_rad = 0.0f;  // största roll/pitch-fel i skattningen
+    float est_alt_err_m = 0.0f;   // största höjdfel i skattningen (efter arm)
+    float est_vz_err_m_s = 0.0f;  // största vz-fel i skattningen (efter arm)
+    int64_t armed_us = -1;
+    int64_t land_us = -1;
+    int64_t disarmed_us = -1;     // efter landningen
+    int64_t touchdown_us = -1;    // verklig markkontakt i LAND
+    // Vad landningsdetekteringen ser efter touchdown: skattad höjd över
+    // markreferensen och |vz|, och andel steg där båda villkoren håller.
+    float landed_alt_min_m = 1e9f, landed_alt_max_m = -1e9f, landed_vz_max_m_s = 0.0f;
+    int landed_steps = 0, landed_ok_steps = 0;
     bool failsafe = false;
+    bool mission_done = false;
+    commander::Mode final_mode = commander::Mode::kDisarmed;
 };
 
 // Samma kedja som FC:n: (filter ->) commander + uppdrag -> regulator ->
 // mixer -> duty, mot modellen. Med use_filter kommer attityd och rates
-// från komplementärfiltret på modellens IMU, annars från facit. Loggen
-// bedömer alltid den verkliga flygningen.
-FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false)
+// från komplementärfiltret på modellens IMU, annars från facit. Med
+// use_baro kommer höjd och vz från höjdfiltret (accelerometer + barometer
+// 25 Hz). Innan det är initierat är höjden NaN, så att commandern inte
+// armar på en höjd som inte finns. Loggen bedömer alltid den verkliga
+// flygningen.
+FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, bool use_baro = false)
 {
     estimator::AttitudeFilter filter{estimator::Config{}};
+    estimator::AltitudeFilter alt_filter{estimator::AltitudeConfig{}};
     commander::Commander cmdr{commander::Config{}};
     commander::Mission mission{commander::Mission::Config{}};
     control::FlightController ctrl(control::default_config());
     const mixer::Mixer<airframe::kNumRotors> mix(airframe::kRotors, airframe::kThrustMinN,
                                                  airframe::kThrustMaxN);
     FlightLog log;
+    float arm_alt_m = 0.0f;
     bool was_active = false;
     int64_t hover_since_us = -1;
     const int steps = int(duration_s / kDt);
@@ -377,17 +412,28 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false)
         const int64_t t_us = int64_t(k) * 10000;
         const StateEstimate truth = quad.estimate(t_us);
         StateEstimate s = truth;
-        if (use_filter) {
-            float gyro[3], accel[3];
+        float gyro[3], accel[3];
+        if (use_filter || use_baro) {
             quad.imu(gyro, accel);
+        }
+        if (use_filter) {
             filter.update(accel, gyro, kDt);
             filter.euler(s.attitude_rad);
             for (int a = 0; a < 3; a++) {
                 s.rate_rad_s[a] = filter.rate()[a];
             }
         }
+        if (use_baro) {
+            // Som i FC:ns estimator-tråd: prediktera, sedan korrigera.
+            alt_filter.predict(accel, use_filter ? filter.quat() : quad.q, kDt);
+            if (k % 4 == 0) {
+                alt_filter.correct(quad.baro(t_us), t_us);
+            }
+            s.altitude_m = alt_filter.initialized() ? alt_filter.altitude() : NAN;
+            s.climb_rate_m_s = alt_filter.initialized() ? alt_filter.climb_rate() : NAN;
+        }
         commander::Output o = cmdr.update({t_us, s.attitude_rad[0], s.attitude_rad[1], s.altitude_m,
-                                           s.climb_rate_m_s});
+                                           s.climb_rate_m_s, was_active ? ctrl.thrust_n() : 0.0f});
         commander::Command cmd;
         if (mission.step(t_us, o.mode, cmd) && cmdr.request(cmd)) {
             o = cmdr.output();
@@ -416,6 +462,34 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false)
                                                        fabsf(s.attitude_rad[1] - truth.attitude_rad[1])));
         log.drift_xy_m = fmaxf(log.drift_xy_m, sqrtf(quad.pos[0] * quad.pos[0] + quad.pos[1] * quad.pos[1]));
         log.failsafe |= o.mode == commander::Mode::kFailsafe;
+        if (o.motors_armed && log.armed_us < 0) {
+            log.armed_us = t_us;
+            arm_alt_m = s.altitude_m;  // commanderns markreferens
+        }
+        if (o.mode == commander::Mode::kLand && log.land_us < 0) {
+            log.land_us = t_us;
+        }
+        if (log.land_us >= 0 && o.mode == commander::Mode::kDisarmed && log.disarmed_us < 0) {
+            log.disarmed_us = t_us;
+        }
+        if (o.mode == commander::Mode::kLand && quad.pos[2] <= 0.0f) {
+            if (log.touchdown_us < 0) {
+                log.touchdown_us = t_us;
+            }
+            const commander::Config cc{};
+            const float above = s.altitude_m - arm_alt_m;
+            log.landed_alt_min_m = fminf(log.landed_alt_min_m, above);
+            log.landed_alt_max_m = fmaxf(log.landed_alt_max_m, above);
+            log.landed_vz_max_m_s = fmaxf(log.landed_vz_max_m_s, fabsf(s.climb_rate_m_s));
+            log.landed_steps++;
+            if (ctrl.thrust_n() < cc.landed_max_thrust_n && fabsf(s.climb_rate_m_s) < cc.landed_speed_m_s) {
+                log.landed_ok_steps++;
+            }
+        }
+        if (log.armed_us >= 0 && isfinite(s.altitude_m)) {
+            log.est_alt_err_m = fmaxf(log.est_alt_err_m, fabsf(s.altitude_m - truth.altitude_m));
+            log.est_vz_err_m_s = fmaxf(log.est_vz_err_m_s, fabsf(s.climb_rate_m_s - truth.climb_rate_m_s));
+        }
         if (o.mode == commander::Mode::kHover) {
             log.reached_hover = true;
             if (hover_since_us < 0) {
@@ -427,26 +501,42 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false)
             }
         }
     }
-    zassert_true(mission.done(), "uppdraget ska vara klart");
-    zassert_equal(cmdr.mode(), commander::Mode::kDisarmed, "läge %s", commander::mode_name(cmdr.mode()));
+    log.mission_done = mission.done();
+    log.final_mode = cmdr.mode();
     return log;
 }
 
-void check_flight(const FlightLog &log, const char *name, float max_yaw_rad = 5.0f * kDeg)
+void check_flight(const FlightLog &log, const char *name, float max_yaw_rad = 5.0f * kDeg,
+                  float max_hover_err_m = 0.05f, float max_alt_m = 1.15f, float max_drift_m = 0.5f)
 {
     TC_PRINT("%s: topp %d mm, hover-fel %d mm, hover-lutning %d mrad, max lutning %d mrad, "
              "yaw %d mrad, drift %d mm, skattningsfel %d mrad\n",
              name, int(log.max_alt_m * 1000), int(log.hover_alt_err_m * 1000),
              int(log.hover_tilt_rad * 1000), int(log.max_tilt_rad * 1000),
              int(log.yaw_drift_rad * 1000), int(log.drift_xy_m * 1000), int(log.est_err_rad * 1000));
+    TC_PRINT("%s: höjdskattning max fel %d mm / %d mm/s, arm %d ms, land %d ms, disarm %d ms, "
+             "slutläge %s\n",
+             name, int(log.est_alt_err_m * 1000), int(log.est_vz_err_m_s * 1000),
+             int(log.armed_us / 1000), int(log.land_us / 1000), int(log.disarmed_us / 1000),
+             commander::mode_name(log.final_mode));
+    if (log.touchdown_us >= 0) {
+        TC_PRINT("%s: touchdown %d ms, på marken: skattad höjd över markref [%d, %d] mm, "
+                 "max |vz| %d mm/s, landad-villkoret uppfyllt %d %% av stegen\n",
+                 name, int(log.touchdown_us / 1000), int(log.landed_alt_min_m * 1000),
+                 int(log.landed_alt_max_m * 1000), int(log.landed_vz_max_m_s * 1000),
+                 log.landed_steps ? 100 * log.landed_ok_steps / log.landed_steps : 0);
+    }
+    zassert_true(log.mission_done, "%s: uppdraget ska vara klart", name);
+    zassert_equal(log.final_mode, commander::Mode::kDisarmed, "%s: slutläge %s", name,
+                  commander::mode_name(log.final_mode));
     zassert_false(log.failsafe, "%s: failsafe", name);
     zassert_true(log.reached_hover, "%s: nådde aldrig HOVER", name);
-    zassert_true(log.max_alt_m < 1.15f, "%s: översläng", name);
-    zassert_true(log.hover_alt_err_m < 0.05f, "%s: höjdfel i hover", name);
+    zassert_true(log.max_alt_m < max_alt_m, "%s: översläng", name);
+    zassert_true(log.hover_alt_err_m < max_hover_err_m, "%s: höjdfel i hover", name);
     zassert_true(log.hover_tilt_rad < 3.0f * kDeg, "%s: lutning i hover", name);
     zassert_true(log.max_tilt_rad < 10.0f * kDeg, "%s: lutning under flygningen", name);
     zassert_true(log.yaw_drift_rad < max_yaw_rad, "%s: yaw-drift", name);
-    zassert_true(log.drift_xy_m < 0.5f, "%s: glidning i x/y", name);
+    zassert_true(log.drift_xy_m < max_drift_m, "%s: glidning i x/y", name);
 }
 
 }  // namespace
@@ -497,4 +587,47 @@ ZTEST(control, test_closed_loop_mission_with_filter_robust)
     const FlightLog log = fly_mission(quad, 20.0f, true);
     check_flight(log, "filter robust", 0.005f * 20.0f + 3.0f * kDeg);
     zassert_true(log.est_err_rad < 3.0f * kDeg, "skattningsfel %f", double(log.est_err_rad));
+}
+
+// --- Med höjdfiltret i loopen --------------------------------------------------
+//
+// Hela skattningen som på FC:n: attitydfiltret och höjdfiltret (accelerometer
+// + barometer 25 Hz). Utan barometerbrus ska flygningen se ut som med facit.
+
+ZTEST(control, test_closed_loop_mission_with_baro_noise_free)
+{
+    Quad quad;
+    quad.baro_noise = 0.0f;
+    const FlightLog log = fly_mission(quad, 20.0f, true, true);
+    check_flight(log, "baro brusfri");
+    zassert_true(log.est_alt_err_m < 0.02f, "höjdfel %f", double(log.est_alt_err_m));
+}
+
+// Barometer med σ = 0,5 m, som i sim:en.
+ZTEST(control, test_closed_loop_mission_with_baro)
+{
+    Quad quad;
+    const FlightLog log = fly_mission(quad, 25.0f, true, true);
+    check_flight(log, "baro", 5.0f * kDeg, 0.4f, 1.5f);
+}
+
+// Barometer med brus och drift, avvikande modell och gyrobias.
+ZTEST(control, test_closed_loop_mission_with_baro_robust)
+{
+    Quad quad;
+    quad.mass_kg = 1.2f * airframe::kMassKg;
+    quad.tau_up_s = 0.1f;
+    quad.disturbance_nm[0] = 0.05f;
+    quad.disturbance_nm[1] = -0.05f;
+    quad.gyro_bias[0] = 0.02f;
+    quad.gyro_bias[1] = -0.015f;
+    quad.gyro_bias[2] = 0.005f;
+    quad.gyro_noise = 0.01f;
+    quad.accel_noise = 0.2f;
+    quad.baro_drift_m_s = 0.005f;
+    const FlightLog log = fly_mission(quad, 25.0f, true, true);
+    // Glidningen: samma gyrobias som i "filter robust" (0,47 m), men drönaren
+    // är i luften ca 1,5 s längre (senare arm, högre hover-höjd vid landning).
+    // Utan positionshållning (fas 3) växer glidningen med tiden i luften.
+    check_flight(log, "baro robust", 0.005f * 25.0f + 3.0f * kDeg, 0.4f, 1.5f, 0.6f);
 }

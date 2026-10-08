@@ -10,6 +10,7 @@ set(FC_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 target_include_directories(app PRIVATE ${FC_SRC})
 target_sources(app PRIVATE
   src/main.cpp
+  ${FC_SRC}/altitude.cpp
   ${FC_SRC}/commander.cpp
   ${FC_SRC}/estimator.cpp
   ${FC_SRC}/flight_control.cpp

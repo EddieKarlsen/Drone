@@ -6,14 +6,10 @@ namespace commander {
 
 namespace {
 
-// Vid landning rampas börvärdet en bit under marken, så att höjdregulatorn
-// trycker ner drönaren i stället för att sväva precis ovanför.
-constexpr float kLandSetpointBelowGroundM = 0.1f;
-
 bool finite(const Sample &s)
 {
     return isfinite(s.roll_rad) && isfinite(s.pitch_rad) && isfinite(s.altitude_m) &&
-           isfinite(s.climb_rate_m_s);
+           isfinite(s.climb_rate_m_s) && isfinite(s.thrust_n);
 }
 
 }  // namespace
@@ -80,7 +76,7 @@ void Commander::enter(Mode m)
 {
     mode_ = m;
     tilted_ = false;
-    landed_ = false;
+    landed_us_ = 0;
 }
 
 void Commander::trigger_fault(Fault f)
@@ -151,16 +147,14 @@ Output Commander::update(const Sample &s)
     }
     case Mode::kLand: {
         setpoint_m_ = fmaxf(setpoint_m_ - cfg_.descent_rate_m_s * dt_s,
-                            ground_altitude_m_ - kLandSetpointBelowGroundM);
-        const bool on_ground = s.altitude_m - ground_altitude_m_ < cfg_.landed_altitude_m &&
+                            ground_altitude_m_ - cfg_.land_below_ground_m);
+        const bool on_ground = s.thrust_n < cfg_.landed_max_thrust_n &&
                                fabsf(s.climb_rate_m_s) < cfg_.landed_speed_m_s;
-        if (!on_ground) {
-            landed_ = false;
-        } else if (!landed_) {
-            landed_ = true;
-            landed_since_us_ = s.timestamp_us;
+        landed_us_ += on_ground ? dt_us : -dt_us;
+        if (landed_us_ < 0) {
+            landed_us_ = 0;
         }
-        if (landed_ && s.timestamp_us - landed_since_us_ >= cfg_.landed_time_us) {
+        if (landed_us_ >= cfg_.landed_time_us) {
             enter(Mode::kDisarmed);
         }
         break;

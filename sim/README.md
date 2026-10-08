@@ -53,9 +53,10 @@ så skriptet avslutar med `skip_cleanup=True`.
 `tests/` körs med pytest (finns i NCS-toolchainen, se
 `../fc/scripts/ncs_env.sh`):
 
-- `test_bridge.py`: paketformatet, kontrakt mot FC-sidan (structen i
-  `sim_imu.c`, portar och kanaler i overlayn, antal rotorer) och
-  lockstep. Ingen FC behövs.
+- `test_bridge.py`: paketformatet, kontrakt mot FC-sidan (structarna i
+  `sim_imu.c` och `sim_baro.c`, portar och kanaler i overlayn, antal
+  rotorer, ISA-konstanterna), barometermodellen och lockstep. Ingen FC
+  behövs.
 - `test_fc_integration.py`: den riktiga FC-binären mot bryggan, inklusive
   uppdraget och varje failsafe (sim:en tystnar, glapp, trasig data i
   luften, lutning). Hoppas
@@ -111,6 +112,63 @@ Layouten och tecknen är verifierade dynamiskt med FC:ns motortest
 
 Fysikaliska data som skriptet skriver ut vid start: massa 1,240 kg och
 tröghet för rot-länken (diagonal) ≈ 0,013 / 0,014 / 0,013 kg·m².
+
+## Sensorer: modellen, vad FC:n använder och avvikelse mot facit
+
+### Vad modellen har (utrett 2026-10-08)
+
+ARL-Robot-1-modellen (`Robots/NTNU/ARL-Robot-1/arl_robot_1.usd` på
+Nucleus) har **inga sensorer**. Vid genomgång av alla prims i USD-filen
+fanns bara `base_link` och de fyra propellrarna (rigid bodies, fasta joints
+mot `base_link`), var och en med visuell geometri och kollisionsgeometri.
+Det finns ingen kamera, ingen avståndssensor (ultraljud/ToF/lidar), inget
+optiskt flöde och ingen IMU-prim. `ARL_ROBOT_1_CFG` definierar bara
+thrusterna, och `activate_contact_sensors=True` slår bara på möjligheten
+att lägga till kontaktsensorer.
+
+Alla sensordata räknas därför fram i `launch_hover_env.py` (IMU) och
+`bridge.py` (barometer) från simulatorns tillstånd. En avståndssensor nedåt
+kan läggas till som en Isaac Lab `RayCaster` (t.ex. i fas 2, ihop med
+optiskt flöde från en kamera). Landningsdetekteringen bygger därför på
+thrust och vz i stället för markkontakt (se `../fc/README.md`, "Flyglägen
+och failsafe"). Isaacs kontaktsensorer skulle bara vara facit, eftersom
+det inte finns någon motsvarighet på hårdvaran.
+
+### Vad som används nu
+
+| Storhet | Källa i sim:en | FC:n använder den till | Brus/fel som läggs på |
+|---|---|---|---|
+| Gyro | poseändringen mellan två steg (5 ms fördröjning) | attitydfiltret | inget |
+| Accelerometer | PhysX `body_lin_acc_w`, roterad till kroppsramen | attitydfiltret, höjdfiltret | inget |
+| Barometer | `bridge.Barometer`: sann höjd → tryck, 25 Hz | höjdfiltret (skuggläge) | σ = 0,5 m vitt brus, 0,3 m drift (τ = 300 s) |
+| Roll/pitch | **skattad** (komplementärfilter) | regleringen, failsafe | – |
+| Yaw | **skattad** (integrerat gyro, ingen magnetometer) | regleringen | – |
+| Höjd, vz | **facit** (`pos`/`vel` i state-paketet) | regleringen, commandern | inget |
+| Horisontell hastighet | **facit** | hastighetsloopen | inget |
+| Position x/y | facit (skickas, används inte) | – | – |
+
+Isaacs IMU har varken brus eller bias. Resultaten nedan är därför bättre
+än vad en riktig IMU skulle ge. FC:ns closed-loop-test i C++
+(`../fc/tests/control`) lägger på IMU-brus och gyrobias, och är det
+pessimistiska komplementet.
+
+### Typisk avvikelse mot facit i Isaac
+
+Från FC-loggen, som skriver största felet per sekund. Uppdraget är arm,
+takeoff till 1 m, hover 5 s och landning.
+
+| Skattning | Uppmätt avvikelse | Kommentar |
+|---|---|---|
+| Roll/pitch | 0–4 mrad (2026-10-02, 2026-10-08) | Första sekunden upp till ca 390 mrad: spawn-fallet (5 cm) innan filtret riktat in sig. Det är rättat långt före arm. |
+| Yaw | konstant ca −48 mrad | Förskjutning från inriktningen vid start. Driver inte, eftersom gyrot är biasfritt i Isaac. |
+| Höjd (skuggläge), brusfri barometer | hover 2–3 mm, takeoff ≤ 7 mm, på marken ≤ 8 mm | Visar att prediktionen med accelerometern stämmer med Isaac. |
+| vz (skuggläge), brusfri barometer | hover 3–5 mm/s, takeoff ≤ 22 mm/s, touchdown 83 mm/s | Vid touchdown fångar PhysX-accelerometern (en sampling per steg) inte hela kontaktstöten. Läker inom 1–2 s. |
+| Höjd (skuggläge), σ = 0,5 m | 100–350 mm (snitt ≈ 220 mm) | Teoretiskt σ_h ≈ 12 cm vid ω = 0,7 (`../fc/src/altitude.hpp`), så max per sekund blir 1,5–3σ. |
+| vz (skuggläge), σ = 0,5 m | 60–200 mm/s (snitt ≈ 150 mm/s) | Teoretiskt σ_vz ≈ 8 cm/s. |
+| Accelerometerbias (skattad) | brusfri −4…+3 mm/s², σ = 0,5 m −35…+26 mm/s² | Ingen systematisk avvikelse: Isaacs accelerometer har ingen bias. |
+
+Samma flygning mot `fake_sim.py` ger nästan identiska siffror, vilket är
+vad integrationstestet kontrollerar (`test_altitude_shadow_during_mission`).
 
 ## Vad som INTE är gjort än
 

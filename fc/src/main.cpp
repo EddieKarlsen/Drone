@@ -342,9 +342,11 @@ void log_mode_change(commander::Mode from, commander::Mode to)
 ControlOutput run_commander(const StateEstimate &state)
 {
     const commander::Mode before = flight_commander.mode();
+    // Thrusten från förra reglersteget, för landningsdetekteringen.
+    const float thrust_n = control_was_active ? flight_controller.thrust_n() : 0.0f;
     commander::Output o = flight_commander.update({state.timestamp_us, state.attitude_rad[0],
                                                    state.attitude_rad[1], state.altitude_m,
-                                                   state.climb_rate_m_s});
+                                                   state.climb_rate_m_s, thrust_n});
     commander::Command cmd;
     if (IS_ENABLED(CONFIG_DRONE_AUTO_MISSION) && mission.step(state.timestamp_us, o.mode, cmd) &&
         flight_commander.request(cmd)) {
