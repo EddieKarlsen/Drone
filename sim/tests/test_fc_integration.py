@@ -56,11 +56,18 @@ class Fc:
 
 
 class Sim:
-    """Minimal sim-sida: skickar state, väntar på exakt ett motorpaket."""
+    """Minimal sim-sida: skickar state, väntar på exakt ett motorpaket.
 
-    def __init__(self):
+    Med baro=True skickas en brusfri barometer (höjden = pos[2]) vart
+    fjärde steg, som sim:arna gör. FC:n flyger på höjdfiltret och armar
+    inte förrän det har initierats (1 s barometer).
+    """
+
+    def __init__(self, baro=True):
         self.bridge = bridge.SimBridge()
         self.t_us = 0
+        self.baro = baro
+        self.steps = 0
 
     def close(self):
         self.bridge._cmd_sock.close()
@@ -79,6 +86,11 @@ class Sim:
     def step(self, **state) -> list[float]:
         """Ett fysiksteg i lockstep. Returnerar FC:ns duty."""
         before = self.bridge.cmd_packets
+        self.steps += 1
+        alt = state.get("pos", (0.0, 0.0, 0.0))[2]
+        # ISA-formeln gäller under 11 km: extrema testhöjder får ingen barometer.
+        if self.baro and self.steps % 4 == 0 and math.isfinite(alt) and abs(alt) < 11_000:
+            self.send_baro(altitude_m=alt)
         self.send(**state)
         assert self.bridge.wait_for_motor_duty(REPLY_TIMEOUT_S), f"inget svar från FC vid t={self.t_us} us"
         assert self.bridge.cmd_packets == before + 1, "FC:n svarade med fler än ett paket"
@@ -113,6 +125,14 @@ def sim(fc):
     s.close()
 
 
+@pytest.fixture
+def sim_without_baro(fc):
+    s = Sim(baro=False)
+    s.connect()
+    yield s
+    s.close()
+
+
 def assert_valid_duty(duty):
     assert len(duty) == bridge.NUM_MOTORS
     for d in duty:
@@ -126,11 +146,14 @@ def test_lockstep_one_reply_per_state(sim):
     assert not sim.bridge.wait_for_motor_duty(0.2)
 
 
+# Statusloggen visar höjdfiltrets skattning: brusfri barometer på 1,25 m
+# och ingen acceleration ger 1250 mm och vz 0 när filtret är initierat.
 def test_fc_logs_state(fc, sim):
-    for _ in range(150):
-        sim.step(pos=(0.0, 0.0, 1.25), vel=(0.0, 0.0, -0.5))
+    for _ in range(250):
+        sim.step(pos=(0.0, 0.0, 1.25))
     log = fc.log()
-    assert re.search(r"alt=1250/-?\d+ mm vz=-500 mm/s", log), log
+    # ±3 mm: float-ISA har ca 2,6 mm upplösning nära havsytan.
+    assert re.search(r"alt=12(4[7-9]|5[0-3])/-?\d+ mm vz=0 mm/s", log), log
 
 
 def test_wrong_size_packet_is_ignored(fc, sim):
@@ -195,15 +218,16 @@ def test_fake_sim_runs_against_fc(fc):
 
 # --- Commander: uppdrag och failsafe ------------------------------------------
 #
-# FC:n armar 1 s efter första samplet och begär takeoff efter 1 s på
-# tomgång (CONFIG_DRONE_AUTO_MISSION). Så länge regulatorerna är en stub
-# stannar den i TAKEOFF, vilket räcker för att testa failsafe i luften.
+# FC:n armar när höjdfiltret är initierat och sensorerna varit friska i 1 s
+# (ca 2 s efter första samplet) och begär takeoff efter 1 s på tomgång
+# (CONFIG_DRONE_AUTO_MISSION). Höjden står still i testet, så FC:n stannar
+# i TAKEOFF, vilket räcker för att testa failsafe i luften.
 
 ROLL_90 = (math.sin(math.pi / 4), 0.0, 0.0, math.cos(math.pi / 4))
 
 
 def fly_until_takeoff(fc, sim):
-    for _ in range(250):  # 2,5 s sim-tid
+    for _ in range(350):  # 3,5 s sim-tid
         assert_valid_duty(sim.step())
     log = fc.log()
     assert "läge DISARMED -> IDLE" in log, log
@@ -224,9 +248,18 @@ def test_mission_arms_and_takes_off(fc, sim):
 
 
 def test_disarmed_until_sensors_healthy(fc, sim):
-    for _ in range(90):  # under 1 s: får inte arma
+    for _ in range(190):  # 1 s init + under 1 s friska: får inte arma
         assert_valid_duty(sim.step())
     assert "-> IDLE" not in fc.log()
+
+
+# Utan barometer finns ingen höjd: FC:n får aldrig arma.
+def test_never_arms_without_baro(fc, sim_without_baro):
+    for _ in range(400):
+        assert_valid_duty(sim_without_baro.step())
+    log = fc.log()
+    assert "höjdfilter: väntar på barometer" in log, log
+    assert "-> IDLE" not in log, log
 
 
 # Sim:en tystnar (kraschar/hänger) när drönaren är i luften: FC:n ska
@@ -272,10 +305,13 @@ def test_failsafe_on_tilt(fc, sim):
     assert "läge TAKEOFF -> FAILSAFE (lutning)" in fc.log()
 
 
-# Hela fas 1-uppdraget, med FC:ns riktiga regulatorer mot fake_sim.py
-# (vertikal punktmassa med ARL-robotens massa och motorfördröjning).
+# Hela fas 1-uppdraget, med FC:ns riktiga regulatorer och höjdfiltret mot
+# fake_sim.py (vertikal punktmassa med ARL-robotens massa och
+# motorfördröjning), med brusfri barometer. Med brus: se
+# test_altitude_filter_during_mission.
 def test_mission_flies_against_fake_sim(fc):
-    out = subprocess.run([sys.executable, str(SIM_DIR / "fake_sim.py"), "--duration", "17"],
+    out = subprocess.run([sys.executable, str(SIM_DIR / "fake_sim.py"), "--duration", "20",
+                          "--baro-sigma", "0", "--baro-drift", "0"],
                          capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     log = fc.log()
@@ -292,29 +328,27 @@ def test_mission_flies_against_fake_sim(fc):
     assert sp == 1000
 
 
-# --- Höjdfiltret i skuggläge ---------------------------------------------------
+# --- Höjdfiltret ----------------------------------------------------------------
 #
-# Filtret körs på accelerometer + barometer och loggar felet mot facit en
-# gång per sekund. Regleringen får fortfarande höjden från facit.
+# Filtret körs på accelerometer + barometer, regleringen flyger på det, och
+# det loggar felet mot facit en gång per sekund.
 
-SHADOW_RE = re.compile(r"höjdfilter \(skugga\): h=(-?\d+) mm \(facit (-?\d+)\), max fel h (-?\d+) mm, "
+FILTER_RE = re.compile(r"höjdfilter: h=(-?\d+) mm \(facit (-?\d+)\), max fel h (-?\d+) mm, "
                        r"vz (-?\d+) mm/s, accelbias (-?\d+) mm/s², kastade (\d+)")
 
 
-def test_altitude_shadow_waits_without_baro(fc, sim):
+def test_altitude_filter_waits_without_baro(fc, sim_without_baro):
     for _ in range(150):
-        assert_valid_duty(sim.step())
+        assert_valid_duty(sim_without_baro.step())
     log = fc.log()
-    assert "höjdfilter (skugga): väntar på barometer" in log, log
-    assert not SHADOW_RE.search(log)
+    assert "höjdfilter: väntar på barometer" in log, log
+    assert not FILTER_RE.search(log)
 
 
-def test_altitude_shadow_tracks_baro(fc, sim):
-    for i in range(300):
-        if i % 4 == 0:
-            sim.send_baro(altitude_m=2.0)
+def test_altitude_filter_tracks_baro(fc, sim):
+    for _ in range(300):
         assert_valid_duty(sim.step(pos=(0.0, 0.0, 2.0)))
-    lines = SHADOW_RE.findall(fc.log())
+    lines = FILTER_RE.findall(fc.log())
     assert len(lines) >= 2, fc.log()
     h, truth, *_ = (int(v) for v in lines[-1])
     assert truth == 2000
@@ -323,14 +357,15 @@ def test_altitude_shadow_tracks_baro(fc, sim):
 
 # NaN och orimligt tryck kastas av drivrutinen och når aldrig filtret.
 @pytest.mark.parametrize("pressure", [math.nan, math.inf, 0.0, 1e9], ids=["nan", "inf", "zero", "huge"])
-def test_invalid_baro_is_dropped(fc, sim, pressure):
+def test_invalid_baro_is_dropped(fc, sim_without_baro, pressure):
     for i in range(150):
         if i % 4 == 0:
-            sim.send_baro(pressure_pa=pressure)
-        assert_valid_duty(sim.step())
+            sim_without_baro.send_baro(pressure_pa=pressure)
+        assert_valid_duty(sim_without_baro.step())
     log = fc.log()
     assert "ogiltigt barometerpaket kastat" in log, log
-    assert "höjdfilter (skugga): väntar på barometer" in log
+    assert "höjdfilter: väntar på barometer" in log
+    assert "-> IDLE" not in log
 
 
 def test_wrong_size_baro_packet_is_ignored(fc, sim):
@@ -340,24 +375,31 @@ def test_wrong_size_baro_packet_is_ignored(fc, sim):
     assert "fel paketstorlek 7, förväntade 12" in fc.log()
 
 
-# Hela uppdraget mot fake_sim.py, med och utan barometerbrus. Utan brus ska
-# skattningen följa facit på några mm genom takeoff, hover och touchdown
-# (fel i prediktionen eller inkopplingen syns här). Med σ = 0,5 m och drift
-# är gränserna ca 4σ av den teoretiska spridningen (σ_h ≈ 12 cm, σ_v ≈ 8
-# cm/s, se fc/src/altitude.hpp), eftersom loggen visar största felet per
-# sekund.
+# Hela uppdraget mot fake_sim.py, med regleringen på höjdfiltret, med och
+# utan barometerbrus. Utan brus ska skattningen följa facit på några mm
+# genom takeoff, hover och touchdown. Med σ = 0,5 m och drift är gränserna
+# ca 4σ av den teoretiska spridningen (σ_h ≈ 12 cm, σ_v ≈ 8 cm/s, se
+# fc/src/altitude.hpp), eftersom loggen visar största felet per sekund. Den
+# verkliga hover-höjden (facit) ska ligga inom samma gräns från 1 m.
 @pytest.mark.parametrize("baro_args, max_h_mm, max_vz_mm_s", [
     (["--baro-sigma", "0", "--baro-drift", "0"], 20, 20),
     ([], 450, 300),
 ], ids=["noise-free", "noisy"])
-def test_altitude_shadow_during_mission(fc, baro_args, max_h_mm, max_vz_mm_s):
-    out = subprocess.run([sys.executable, str(SIM_DIR / "fake_sim.py"), "--duration", "17", *baro_args],
+def test_altitude_filter_during_mission(fc, baro_args, max_h_mm, max_vz_mm_s):
+    out = subprocess.run([sys.executable, str(SIM_DIR / "fake_sim.py"), "--duration", "22", *baro_args],
                          capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     log = fc.log()
-    assert "läge LAND -> DISARMED" in log, log
-    lines = [tuple(int(v) for v in m) for m in SHADOW_RE.findall(log)]
-    assert len(lines) >= 14, log
+    modes = re.findall(r"läge (\w+) -> (\w+)", log)
+    assert modes == [("DISARMED", "IDLE"), ("IDLE", "TAKEOFF"), ("TAKEOFF", "HOVER"),
+                     ("HOVER", "LAND"), ("LAND", "DISARMED")], modes
+    lines = [tuple(int(v) for v in m) for m in FILTER_RE.findall(log)]
+    assert len(lines) >= 18, log
+    # Facit i hover (statusraden och filterraden loggas samma sekund).
+    hover_truth = [int(t) for t in re.findall(r"facit (-?\d+)\)[^\n]*\n[^\n]*HOVER", log)]
+    assert len(hover_truth) >= 3, log
+    for truth in hover_truth[1:]:
+        assert abs(truth - 1000) < max_h_mm + 50, hover_truth
     # Första raden kan täcka initieringen (medelvärdet av 1 s barometer).
     for h, truth, max_err_h, max_err_vz, bias, rejected in lines[1:]:
         assert max_err_h < max_h_mm, lines

@@ -68,6 +68,15 @@ config DRONE_ATTITUDE_GROUND_TRUTH
 	  För felsökning: isolerar regleringen från skattningen. Filtret
 	  körs ändå, så att skattningsfelet syns i loggen.
 
+config DRONE_ALTITUDE_GROUND_TRUTH
+	bool "Ta höjd och vz från sim:ens facit i stället för höjdfiltret"
+	help
+	  För felsökning: isolerar regleringen från höjdskattningen. Filtret
+	  (accelerometer + barometer) körs ändå i skuggläge, så att
+	  skattningsfelet syns i loggen. Utan det här valet flyger FC:n på
+	  filtret, och höjden är NaN tills filtret är initierat (ca 1 s
+	  barometer), så att commandern inte armar på en höjd som inte finns.
+
 config DRONE_AUTO_MISSION
 	bool "Kör fas 1-uppdraget automatiskt (arm, takeoff, hover, land)"
 	default y

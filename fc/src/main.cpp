@@ -139,6 +139,9 @@ void sensor_thread_fn(void *, void *, void *)
 
 estimator::AttitudeFilter attitude_filter{estimator::Config{}};
 estimator::AltitudeFilter altitude_filter{estimator::AltitudeConfig{}};
+// Loggprefix: syns det "(skugga)" flyger regleringen på facit.
+constexpr const char *kAltitudeMode =
+    IS_ENABLED(CONFIG_DRONE_ALTITUDE_GROUND_TRUTH) ? " (skugga)" : "";
 
 // Ett nytt barometersampel, om det finns. Barometern går långsammare än
 // IMU:n och sample_fetch ger -ENODATA när inget nytt har kommit.
@@ -161,10 +164,12 @@ bool read_baro(float &pressure_pa, int64_t &timestamp_us)
 // (estimator.hpp). Med CONFIG_DRONE_ATTITUDE_GROUND_TRUTH används facit även
 // för attityden.
 //
-// Höjdfiltret (altitude.hpp) går i skuggläge: det körs på accelerometern,
-// attitydskattningen och barometern, och loggar felet mot facit, men
-// regleringen får fortfarande höjd och vz från facit tills filtret är
-// verifierat i Isaac.
+// Höjd och vz från höjdfiltret (altitude.hpp) på accelerometern,
+// attitydskattningen och barometern. Innan filtret är initierat är de NaN:
+// commandern räknar då sensorerna som ogiltiga och armar inte. Med
+// CONFIG_DRONE_ALTITUDE_GROUND_TRUTH tas de från facit, och filtret körs i
+// skuggläge. Horisontell hastighet kommer alltid från facit (på hårdvara:
+// GPS eller optiskt flöde).
 void estimator_thread_fn(void *, void *, void *)
 {
     SensorFrame frame;
@@ -229,22 +234,30 @@ void estimator_thread_fn(void *, void *, void *)
                         log_int(b[0] * 1000), log_int(b[1] * 1000), log_int(b[2] * 1000));
                 max_err_rad = 0.0f;
                 if (altitude_filter.initialized()) {
-                    LOG_INF("höjdfilter (skugga): h=%d mm (facit %d), max fel h %d mm, "
-                            "vz %d mm/s, accelbias %d mm/s², kastade %u",
+                    LOG_INF("höjdfilter%s: h=%d mm (facit %d), max fel h %d mm, "
+                            "vz %d mm/s, accelbias %d mm/s², kastade %u", kAltitudeMode,
                             log_int(altitude_filter.altitude() * 1000),
                             log_int(frame.truth.pos_m[2] * 1000), log_int(max_alt_err_m * 1000),
                             log_int(max_vz_err_m_s * 1000),
                             log_int(altitude_filter.accel_bias() * 1000),
                             altitude_filter.rejected());
                 } else {
-                    LOG_INF("höjdfilter (skugga): väntar på barometer");
+                    LOG_INF("höjdfilter%s: väntar på barometer", kAltitudeMode);
                 }
                 max_alt_err_m = 0.0f;
                 max_vz_err_m_s = 0.0f;
             }
 
-            state.altitude_m = frame.truth.pos_m[2];
-            state.climb_rate_m_s = frame.truth.vel_m_s[2];
+            if (IS_ENABLED(CONFIG_DRONE_ALTITUDE_GROUND_TRUTH)) {
+                state.altitude_m = frame.truth.pos_m[2];
+                state.climb_rate_m_s = frame.truth.vel_m_s[2];
+            } else if (altitude_filter.initialized()) {
+                state.altitude_m = altitude_filter.altitude();
+                state.climb_rate_m_s = altitude_filter.climb_rate();
+            } else {
+                state.altitude_m = NAN;
+                state.climb_rate_m_s = NAN;
+            }
             state.velocity_xy_m_s[0] = frame.truth.vel_m_s[0];
             state.velocity_xy_m_s[1] = frame.truth.vel_m_s[1];
             state.timestamp_us = frame.imu.timestamp_us;

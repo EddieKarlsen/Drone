@@ -15,11 +15,17 @@ Höjdfel i hover under 2 mm efter insvängningen, skattningsfel roll/pitch
 0–4 mrad mot facit, horisontell hastighet inom ±36 mm/s och hover-thrust
 12,17 N (= m·g).
 
-Attityden skattas från gyro och accelerometer. Höjd och horisontell
-hastighet kommer fortfarande från sim:ens ground truth (på hårdvara:
-barometer och GPS/optiskt flöde). Höjdfiltret (accelerometer +
-barometer) körs i skuggläge: det loggar sitt fel mot facit en gång per
-sekund (`höjdfilter (skugga): ...`), men regleringen använder det inte än.
+Attityden skattas från gyro och accelerometer, och höjd och vz från
+accelerometer och barometer (höjdfiltret). Filtret loggar sitt fel mot
+facit en gång per sekund (`höjdfilter: ...`). Horisontell hastighet kommer
+fortfarande från sim:ens ground truth (på hårdvara: GPS eller optiskt
+flöde). `CONFIG_DRONE_ALTITUDE_GROUND_TRUTH=y` tar höjden från facit i
+stället, och filtret körs då i skuggläge (`höjdfilter (skugga): ...`).
+
+FC:n armar först när höjdfiltret är initierat (1 s barometer) och
+sensorerna sedan varit friska i 1 s, alltså ca 2 s efter första samplet.
+Med barometerbrus σ = 0,5 m är hover-höjden osäker på ungefär ±0,3 m
+(markreferensen vid arm plus skattningsfelet i luften).
 Vilka sensorer drönarmodellen har (inga), varifrån varje storhet kommer och
 hur mycket skattningarna typiskt avviker från facit i Isaac står i
 `../sim/README.md`, "Sensorer".
@@ -83,7 +89,7 @@ multilib och är verifierad fungerande.
   av effektivitetsmatrisen. Om något mättas behålls momentet (attityden)
   och total thrust offras. Mixern är ren C++ utan Zephyr-beroenden.
 - `src/flight_control.hpp/.cpp`: kaskaden. Höjd (P → vz, PI → thrust med
-  m·g och lutningskompensation), horisontell hastighet (P → roll/pitch),
+  m·g och lutningskompensation), horisontell hastighet (PI → roll/pitch),
   attityd (P → rate) och rate (PID → moment). Gains i `default_config()`.
 - `src/estimator.hpp/.cpp`: komplementärfilter (Mahony) för attityden,
   med biasskattning, accel-grind och snabb inriktning vid start.
@@ -95,7 +101,7 @@ multilib och är verifierad fungerande.
   höjd, vz och accelerometerbias (accelerometer + barometer), med
   innovationsgrind och återställning efter glapp. Gains och brusanalys
   står i headern. Initieras från medelvärdet av 1 s barometer. Körs i
-  skuggläge i estimator-tråden.
+  estimator-tråden och ger regleringen höjd och vz.
 - `src/state.hpp`: `StateEstimate`, `quat_to_euler` och `world_up_in_body`.
 - `src/commander.hpp/.cpp`: flyglägen (DISARMED, IDLE, TAKEOFF, HOVER,
   LAND, FAILSAFE), failsafe och fas 1-uppdraget. Diagram och regler står
@@ -207,16 +213,17 @@ sanitizern lägger in.
 `-fsanitize=float-cast-overflow` och kör sedan alla pytest-tester i
 `../sim/tests` mot den. Testet spelar sim och kontrollerar varje paket:
 lockstep 1:1, giltig duty i [0, 1], att ogiltiga paket (NaN/inf/för
-stora värden) kastas och att FC:n klarar extrem men giltig data. Höjdfiltret
-i skuggläge kontrolleras under hela uppdraget mot `fake_sim.py`, både utan
-barometerbrus (fel under 20 mm) och med σ = 0,5 m. Ett sanitizer-fynd i
+stora värden) kastas och att FC:n klarar extrem men giltig data. Hela
+uppdraget flygs på höjdfiltret mot `fake_sim.py`, både utan barometerbrus
+(skattningsfel under 20 mm) och med σ = 0,5 m. FC:n får inte arma utan
+barometer. Ett sanitizer-fynd i
 FC-loggen räknas som fel. Portarna 5601–5603 måste vara lediga.
 
 ```sh
 fc/scripts/run_integration.sh
 ```
 
-Allt på en gång (ca 30 s): `fc/scripts/run_tests.sh && fc/scripts/run_integration.sh`.
+Allt på en gång (ca 2,5 min, mest integrationssviten): `fc/scripts/run_tests.sh && fc/scripts/run_integration.sh`.
 
 Motortest mot Isaac verifierar att mixern, rotorlayouten och tecknen
 stämmer i hela kedjan. FC:n ger korta pulser av roll-, pitch- och
@@ -247,7 +254,7 @@ landad när thrusten är under 60 % av hover och |vz| under 0,25 m/s i
 sammanlagt 1 s. Höjdskattningen från barometern är för osäker (±0,3 m)
 för ett höjdvillkor. Touchdown till disarm tar 1,5–2,5 s, eftersom
 regulatorn först ska trycka ner thrusten. Verifierat i Isaac 2026-10-08
-(höjd från facit): touchdown vid t ≈ 13,2 s, thrust 6,65 N en sekund
+(höjd från facit, före inkopplingen av filtret): touchdown vid t ≈ 13,2 s, thrust 6,65 N en sekund
 senare och disarm efter ca 1,6 s, samma som i closed-loop-testet.
 
 Failsafe stänger av motorerna och låser sig tills sensorerna varit friska
@@ -267,5 +274,7 @@ duty 0. Motortestet (`mixer_test.conf`) går förbi commandern.
 Fas 1 är klar: uppdraget flyger i Isaac med egen attitydskattning. Kvar
 innan fas 2, se `../NEXT_STEPS.md`:
 
-1. Höjd från en simulerad barometer (brus, drift) i stället för facit.
+1. Verifiera i Isaac att uppdraget flyger på höjdfiltret (barometer med
+   brus och drift). Filtret är inkopplat i regleringen och testat mot
+   `fake_sim.py`.
 2. Finjustering av gains i Isaac (rate-loopen kan troligen bli snabbare).

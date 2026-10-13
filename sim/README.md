@@ -24,6 +24,20 @@ python3 sim/fake_sim.py --duration 5
   minimal ersättare för att testa protokoll och lockstep
   mot FC:n. Den är verifierad end-to-end (1 motorpaket per fysiksteg, och
   höjden FC:n ser stämmer med sim:ens).
+- `course.py` (utkast): generator för hinderbanor. Mittlinjen genereras
+  först (raksträckor och bågar, mjuk höjdprofil), sedan läggs moduler
+  (port, vägg med fönster, pelarslalom) längs den och utfyllnad utanför
+  korridoren. Bestäms av `(seed, svårighetsgrad)` och sparas som JSON.
+  Hindren är lådor och cylindrar som Isaac kan spawna direkt. Inte
+  inkopplad i `launch_hover_env.py` än.
+- `course_preview.py`: ritar banor ovanifrån och i profil (matplotlib,
+  finns i Isaac-venvet), för att bedöma layouten utan Isaac.
+
+```sh
+python3 sim/course.py --seed 3 --difficulty 0.5 -o /tmp/bana.json
+~/ISAC/.venv/bin/python3 sim/course_preview.py --seeds 0 1 2 3 --difficulty 0.5 -o /tmp/banor.png
+~/ISAC/.venv/bin/python3 sim/course_preview.py --seeds 3 --show   # fönster i stället för fil
+```
 
 **Status: verifierad headless mot FC:n (2026-10-01).** Med varm cache
 startar den på ca 6 s och tar ca 2,7 GB RAM och 2,4 GB VRAM. Första
@@ -57,6 +71,11 @@ så skriptet avslutar med `skip_cleanup=True`.
   `sim_imu.c` och `sim_baro.c`, portar och kanaler i overlayn, antal
   rotorer, ISA-konstanterna), barometermodellen och lockstep. Ingen FC
   behövs.
+- `test_course.py`: hinderbanorna. Samma seed ger samma bana,
+  JSON-formatet, att inget hinder ligger i flygkorridoren (0,35 m från
+  mittlinjen), att linjen inte korsar sig själv, att öppningarna ligger
+  på linjen i ordning och att svårighetsgraden gör banan trängre och
+  längre. Ingen FC behövs.
 - `test_fc_integration.py`: den riktiga FC-binären mot bryggan, inklusive
   uppdraget och varje failsafe (sim:en tystnar, glapp, trasig data i
   luften, lutning). Hoppas
@@ -140,10 +159,10 @@ det inte finns någon motsvarighet på hårdvaran.
 |---|---|---|---|
 | Gyro | poseändringen mellan två steg (5 ms fördröjning) | attitydfiltret | inget |
 | Accelerometer | PhysX `body_lin_acc_w`, roterad till kroppsramen | attitydfiltret, höjdfiltret | inget |
-| Barometer | `bridge.Barometer`: sann höjd → tryck, 25 Hz | höjdfiltret (skuggläge) | σ = 0,5 m vitt brus, 0,3 m drift (τ = 300 s) |
+| Barometer | `bridge.Barometer`: sann höjd → tryck, 25 Hz | höjdfiltret | σ = 0,5 m vitt brus, 0,3 m drift (τ = 300 s) |
 | Roll/pitch | **skattad** (komplementärfilter) | regleringen, failsafe | – |
 | Yaw | **skattad** (integrerat gyro, ingen magnetometer) | regleringen | – |
-| Höjd, vz | **facit** (`pos`/`vel` i state-paketet) | regleringen, commandern | inget |
+| Höjd, vz | **skattad** (höjdfiltret, sedan 2026-10-08; facit med `CONFIG_DRONE_ALTITUDE_GROUND_TRUTH`) | regleringen, commandern | – |
 | Horisontell hastighet | **facit** | hastighetsloopen | inget |
 | Position x/y | facit (skickas, används inte) | – | – |
 
@@ -155,7 +174,8 @@ pessimistiska komplementet.
 ### Typisk avvikelse mot facit i Isaac
 
 Från FC-loggen, som skriver största felet per sekund. Uppdraget är arm,
-takeoff till 1 m, hover 5 s och landning.
+takeoff till 1 m, hover 5 s och landning. Höjdsiffrorna är uppmätta i
+skuggläge (regleringen på facit).
 
 | Skattning | Uppmätt avvikelse | Kommentar |
 |---|---|---|
