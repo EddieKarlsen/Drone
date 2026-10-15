@@ -25,6 +25,8 @@ const char *mode_name(Mode m)
         return "TAKEOFF";
     case Mode::kHover:
         return "HOVER";
+    case Mode::kOffboard:
+        return "OFFBOARD";
     case Mode::kLand:
         return "LAND";
     case Mode::kFailsafe:
@@ -53,7 +55,7 @@ const char *fault_name(Fault f)
 bool Commander::armed() const
 {
     return mode_ == Mode::kIdle || mode_ == Mode::kTakeoff || mode_ == Mode::kHover ||
-           mode_ == Mode::kLand;
+           mode_ == Mode::kOffboard || mode_ == Mode::kLand;
 }
 
 bool Commander::sensors_healthy() const
@@ -67,8 +69,15 @@ Output Commander::output() const
     Output o{};
     o.mode = mode_;
     o.motors_armed = armed();
-    o.control_active = mode_ == Mode::kTakeoff || mode_ == Mode::kHover || mode_ == Mode::kLand;
+    o.control_active = mode_ == Mode::kTakeoff || mode_ == Mode::kHover ||
+                       mode_ == Mode::kOffboard || mode_ == Mode::kLand;
     o.altitude_setpoint_m = setpoint_m_;
+    if (mode_ == Mode::kOffboard) {
+        o.offboard = true;
+        o.velocity_setpoint_m_s[0] = offboard_.velocity_xy_m_s[0];
+        o.velocity_setpoint_m_s[1] = offboard_.velocity_xy_m_s[1];
+        o.yaw_setpoint_rad = offboard_.yaw_rad;
+    }
     return o;
 }
 
@@ -95,8 +104,9 @@ Output Commander::sensor_timeout()
     return output();
 }
 
-Output Commander::update(const Sample &s)
+Output Commander::update(const Sample &s, const OffboardSetpoint &offboard)
 {
+    offboard_ = offboard;
     if (!finite(s)) {
         trigger_fault(Fault::kSensorInvalid);
         return output();
@@ -136,6 +146,15 @@ Output Commander::update(const Sample &s)
     case Mode::kDisarmed:
     case Mode::kIdle:
     case Mode::kHover:
+        break;
+    case Mode::kOffboard:
+        if (offboard_.valid) {
+            setpoint_m_ = ground_altitude_m_ + offboard_.altitude_m;
+        } else {
+            // Planeraren har tystnat: stå still där drönaren är.
+            setpoint_m_ = s.altitude_m;
+            enter(Mode::kHover);
+        }
         break;
     case Mode::kTakeoff: {
         const float target = ground_altitude_m_ + cfg_.takeoff_altitude_m;
@@ -189,8 +208,15 @@ bool Commander::request(Command c)
         setpoint_m_ = ground_altitude_m_;
         enter(Mode::kTakeoff);
         return true;
+    case Command::kOffboard:
+        if (mode_ != Mode::kHover || !offboard_.valid) {
+            return false;
+        }
+        setpoint_m_ = ground_altitude_m_ + offboard_.altitude_m;
+        enter(Mode::kOffboard);
+        return true;
     case Command::kLand:
-        if (mode_ != Mode::kTakeoff && mode_ != Mode::kHover) {
+        if (mode_ != Mode::kTakeoff && mode_ != Mode::kHover && mode_ != Mode::kOffboard) {
             return false;
         }
         // Från uppmätt höjd: ett börvärde som ligger före under
@@ -205,7 +231,7 @@ bool Commander::request(Command c)
     return false;
 }
 
-bool Mission::step(int64_t timestamp_us, Mode mode, Command &cmd)
+bool Mission::step(int64_t timestamp_us, Mode mode, Command &cmd, bool offboard_available)
 {
     if (stage_ == Stage::kDone) {
         return false;
@@ -249,13 +275,28 @@ bool Mission::step(int64_t timestamp_us, Mode mode, Command &cmd)
         }
         return false;
     case Stage::kHover:
-        if (mode == Mode::kLand) {
+        if (mode == Mode::kOffboard) {
+            advance(Stage::kOffboard);
+        } else if (mode == Mode::kLand) {
             advance(Stage::kLand);
         } else if (mode != Mode::kHover) {
             stage_ = Stage::kDone;
+        } else if (offboard_available) {
+            cmd = Command::kOffboard;
+            return true;
         } else if (in_stage_us >= cfg_.hover_time_us) {
             cmd = Command::kLand;
             return true;
+        }
+        return false;
+    case Stage::kOffboard:
+        // Planeraren styr. Tillbaka i HOVER börjar hover-tiden om.
+        if (mode == Mode::kHover) {
+            advance(Stage::kHover);
+        } else if (mode == Mode::kLand) {
+            advance(Stage::kLand);
+        } else if (mode != Mode::kOffboard) {
+            stage_ = Stage::kDone;
         }
         return false;
     case Stage::kLand:

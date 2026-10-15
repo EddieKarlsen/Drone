@@ -15,9 +15,18 @@ python3 sim/fake_sim.py --duration 5
 ## Filer
 
 - `bridge.py`: wire-protokollet (state 72 byte ut, barometer 12 byte ut,
-  4x float duty in), lockstep och barometermodellen (`Barometer`). Inga
-  Isaac-beroenden.
+  4x float duty in, offboard-börvärden 24 byte till FC:n, telemetri 56
+  byte från FC:n), lockstep, barometermodellen (`Barometer`),
+  planerarens sändare (`OffboardLink`), telemetrimottagaren
+  (`TelemetryReceiver`) och den skriptade planeraren (`OffboardScript`).
+  Inga Isaac-beroenden.
+- `flight_record.py`: spelar in en körning (facit + FC:ns telemetri per
+  steg) och räknar mätvärden per fas. Se "A/B-jämförelser" nedan.
+- `ab_run.py`, `ab_compare.py`: kör en matris av varianter x seeds och
+  jämför dem parvis.
 - `launch_hover_env.py`: Isaac Lab-scenen med ARL-Robot-1.
+- `offboard_send.py`: skickar ett fast offboard-börvärde för hand, för att
+  prova OFFBOARD mot Isaac (eller `fake_sim.py --realtime`).
 - `fake_sim.py`: vertikal punktmassa med ARL-robotens massa och Isaacs
   motorfördröjning. Räcker för att flyga höjdloopen och uppdraget
   (används av integrationstestet), men inte för attityd. Från början en
@@ -28,8 +37,8 @@ python3 sim/fake_sim.py --duration 5
   först (raksträckor och bågar, mjuk höjdprofil), sedan läggs moduler
   (port, vägg med fönster, pelarslalom) längs den och utfyllnad utanför
   korridoren. Bestäms av `(seed, svårighetsgrad)` och sparas som JSON.
-  Hindren är lådor och cylindrar som Isaac kan spawna direkt. Inte
-  inkopplad i `launch_hover_env.py` än.
+  Hindren är lådor och cylindrar, som `launch_hover_env.py` spawnar som
+  statiska kolliderare (`--course` eller `--course-seed`, se nedan).
 - `course_preview.py`: ritar banor ovanifrån och i profil (matplotlib,
   finns i Isaac-venvet), för att bedöma layouten utan Isaac.
 
@@ -52,12 +61,108 @@ cloud-Nucleus, så internet krävs då.
 Övriga flaggor: `--spawn-height <m>` (default 0,3), `--zero-g`
 (gravitationen avstängd, används av FC:ns motortest), `--baro-sigma <m>`
 (barometerbrus, default 0,5) och `--baro-drift <m>` (default 0,3). De två
-sista finns även i `fake_sim.py`.
+sista finns även i `fake_sim.py`, liksom inspelningsflaggorna `--seed`,
+`--record`, `--label` och `--stop-when-done` (se "A/B-jämförelser").
+
+`--offboard-altitude <m>` slår på en skriptad planerare i sim-tid
+(`bridge.OffboardScript`): `--offboard-vx/--offboard-vy` (m/s, världsram),
+`--offboard-yaw-deg` och `--offboard-duration` (s, default 8). Börvärdena
+skickas från start och slutar `--offboard-duration` sekunder efter att
+FC:n gått till OFFBOARD (enligt telemetrin). Till skillnad från
+`offboard_send.py` (väggklocka) flyger då varje körning exakt samma sak.
+
+`fake_sim.py --offboard-altitude <m>` spelar även en enkel planerare: den
+skickar ett offboard-börvärde (höjden över marken, hastighet 0) varje steg
+mellan `--offboard-start` och `--offboard-end` (sim-sekunder). FC:n går
+då HOVER -> OFFBOARD -> HOVER och landar. Integrationstestet
+`test_offboard_mission_against_fake_sim` använder det.
+
+```sh
+python3 sim/fake_sim.py --duration 26 --offboard-altitude 1.5 --offboard-end 10
+```
+
+Mot Isaac skickar `offboard_send.py` börvärdena i stället: hastighet
+(`--vx`, `--vy`, världsram), höjd över marken (`--altitude`) och kurs
+(`--yaw-deg`) i 50 Hz under `--duration` sekunder (väggklocka) eller tills
+Ctrl-C. Starta det före HOVER, annars landar uppdraget efter 5 s hover.
+Paket som kommer tidigare ignoreras. När paketen slutar går FC:n tillbaka
+till HOVER efter 0,5 s och landar efter 5 s till. Det finns ingen
+återkoppling, så en hastighet flyttar drönaren hastighet × tid.
+
+```sh
+python3 sim/offboard_send.py --altitude 1.5 --vx 0.5 --yaw-deg 90 --duration 8
+```
+
+**Hinderbana:** `--course <fil.json>` spawnar en sparad bana, och
+`--course-seed <n>` (med `--course-difficulty`, default 0,5) genererar en
+direkt. Hindren är statiska kolliderare i samma färger som
+`course_preview.py`, och start- och målplattan är bara visuella. Banan
+börjar i origo, där drönaren spawnar. Verifierat 2026-10-13 att en kropp
+blir liggande på ett hinder och faller igenom plattorna.
+
+```sh
+~/ISAC/.venv/bin/python3 sim/launch_hover_env.py --course-seed 3 --course-difficulty 1.0
+```
+
+## A/B-jämförelser
+
+För att avgöra *var* ett fel sitter (regulatorn, attitydfiltret eller
+höjdfiltret) flygs samma sak med olika FC-varianter, och mätvärdena
+jämförs. Tre delar:
+
+1. **Telemetri från FC:n** (port 5605, `fc/include/drone/telemetry_link.h`):
+   läge, börvärden, thrust och filtrens skattningar varje reglersteg. Filtren
+   skickas även när regleringen flyger på facit, och flaggorna säger vad den
+   använde, så att skattningsfelet syns i alla varianter.
+2. **Inspelning** (`flight_record.py`, `--record <katalog>` i båda sim:arna):
+   `steps.csv` (ett steg per rad) och `summary.json` med metadata (variant,
+   seed, git-revision, argument), händelser och mätvärden. Mätvärdena är
+   statistik över hela fasen: medel, RMS, std, p95 och max. RMS går att
+   jämföra med en teoretisk σ, och p95 varierar mindre mellan seeds än max.
+   Faser: `hover` (utom 1 s insvängning), `offboard`, `brake` (3 s efter
+   OFFBOARD, med farten bakåt) och `estimation` (skattningsfelet medan
+   motorerna är armerade).
+3. **Matris och jämförelse** (`ab_run.py`, `ab_compare.py`): varje variant
+   körs med samma seeds. Samma seed ger samma barometerbrus, så skillnaden
+   mellan två varianter kan paras seed för seed. Jämförelsen visar medel ±
+   std och sämsta över seeds, och sedan parade differenser mot en referens
+   med 95 %-konfidensintervall (`*` = intervallet innehåller inte 0).
+
+Diagnosen från `NEXT_STEPS.md` (A = all facit, B = bara attityden från
+facit, den vanliga builden och den med mindre barometerbrus):
+
+```sh
+fc/scripts/build_ab_variants.sh     # /tmp/drone_ab/{facit,facit_attityd,filter}
+python3 sim/ab_run.py --sim isaac --seeds 1-5 --out runs/ab/diag --ref facit \
+    --variant facit=/tmp/drone_ab/facit/fc/zephyr/zephyr.exe \
+    --variant facit_attityd=/tmp/drone_ab/facit_attityd/fc/zephyr/zephyr.exe \
+    --variant filter=/tmp/drone_ab/filter/fc/zephyr/zephyr.exe \
+    --variant "filter_baro01=/tmp/drone_ab/filter/fc/zephyr/zephyr.exe --baro-sigma 0.1" \
+    -- --spawn-height 0.25 --course-seed 3 --offboard-altitude 1.5 --offboard-vx 0.5 \
+       --offboard-yaw-deg 90 --offboard-duration 8
+python3 sim/ab_compare.py runs/ab/diag --ref filter   # samma data, annan referens
+```
+
+Varje körning startar FC:n och sim:en på nytt och slutar när uppdraget är
+klart (`--stop-when-done`). Resultaten hamnar i
+`runs/ab/diag/<variant>/seed_<n>/` (även `fc.log` och `sim.log`), och
+jämförelsen i `runs/ab/diag/compare.md`. Redan körda körningar hoppas
+över, så matrisen kan byggas ut med fler seeds eller varianter. `--sim
+fake` kör samma sak mot `fake_sim.py` (bara höjden, ingen GPU).
+
+En körning för hand, utan matrisen:
+
+```sh
+/tmp/drone_ab/filter/fc/zephyr/zephyr.exe &
+~/ISAC/.venv/bin/python3 sim/launch_hover_env.py --headless --stop-when-done --seed 3 \
+    --record runs/manuell --offboard-altitude 1.5 --offboard-vx 0.5
+```
 
 **Barometern** (`bridge.Barometer`): sann höjd plus vitt brus och en
 långsam drift (Gauss–Markov, τ = 300 s), 25 Hz, omräknad till tryck med
 standardatmosfären. Skickas på port 5603 före state-paketet i samma steg,
-och ingår inte i lockstep. Fast seed, så körningarna är reproducerbara.
+och ingår inte i lockstep. Fast seed (`--seed`, default 1), så körningarna är
+reproducerbara.
 
 `simulation_app.close()` hänger i `close_stage()` (100 % CPU, Isaac Sim 5.1),
 så skriptet avslutar med `skip_cleanup=True`.
@@ -71,6 +176,9 @@ så skriptet avslutar med `skip_cleanup=True`.
   `sim_imu.c` och `sim_baro.c`, portar och kanaler i overlayn, antal
   rotorer, ISA-konstanterna), barometermodellen och lockstep. Ingen FC
   behövs.
+- `test_flight_record.py`: inspelningen och mätvärdena på en syntetisk
+  flygning med kända fel, jämförelsen (parade differenser) och körskriptets
+  argument. Ingen FC behövs.
 - `test_course.py`: hinderbanorna. Samma seed ger samma bana,
   JSON-formatet, att inget hinder ligger i flygkorridoren (0,35 m från
   mittlinjen), att linjen inte korsar sig själv, att öppningarna ligger
@@ -78,7 +186,10 @@ så skriptet avslutar med `skip_cleanup=True`.
   längre. Ingen FC behövs.
 - `test_fc_integration.py`: den riktiga FC-binären mot bryggan, inklusive
   uppdraget och varje failsafe (sim:en tystnar, glapp, trasig data i
-  luften, lutning). Hoppas
+  luften, lutning), och offboard (uppdraget via OFFBOARD mot
+  `fake_sim.py`, inget OFFBOARD före HOVER, trasiga paket kastas),
+  telemetrin (ett paket per steg med rätt tid och läge), en inspelad
+  flygning och `ab_run.py` från början till slut mot `fake_sim.py`. Hoppas
   över om inte `DRONE_FC_EXE` är satt.
 
 ```sh

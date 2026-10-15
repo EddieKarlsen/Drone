@@ -45,6 +45,47 @@ config DRONE_SIM_PWM
 	depends on DT_HAS_DRONE_SIM_PWM_ENABLED
 	depends on PWM && NET_SOCKETS
 
+config DRONE_OFFBOARD_UDP
+	bool "Offboard-börvärden från planeraren över UDP"
+	default y
+	depends on NET_SOCKETS
+	help
+	  Tar emot hastighet, höjd och yaw från companion-processen
+	  (drivers/offboard_udp.c). Används i läget OFFBOARD (commander.hpp).
+
+if DRONE_OFFBOARD_UDP
+
+config DRONE_OFFBOARD_UDP_PORT
+	int "UDP-port för offboard-börvärden"
+	default 5604
+
+config DRONE_OFFBOARD_UDP_THREAD_PRIORITY
+	int "Prioritet för offboard-mottagarens tråd"
+	default 6
+	help
+	  Under applikationstrådarna: börvärdena är inte tidskritiska på
+	  samma sätt som IMU:n, och de hämtas av control-tråden.
+
+config DRONE_OFFBOARD_UDP_THREAD_STACK_SIZE
+	int "Stackstorlek för offboard-mottagarens tråd"
+	default 1024
+
+endif
+
+config DRONE_TELEMETRY_UDP
+	bool "Telemetri till sim:en över UDP (inspelning och A/B-jämförelser)"
+	default y
+	depends on NET_SOCKETS
+	help
+	  Skickar läge, börvärden och filtrens skattningar varje reglersteg
+	  (drivers/telemetry_udp.c, include/drone/telemetry_link.h). Sim:en
+	  spelar in dem med sitt facit (sim/flight_record.py).
+
+config DRONE_TELEMETRY_UDP_PORT
+	int "UDP-port för telemetrin"
+	default 5605
+	depends on DRONE_TELEMETRY_UDP
+
 config DRONE_MIXER_TEST
 	bool "Motortest: momentpulser för att verifiera mixer och rotorlayout"
 	help

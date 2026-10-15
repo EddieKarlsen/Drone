@@ -7,7 +7,9 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 
+#include <drone/offboard_link.h>
 #include <drone/sim_imu.h>
+#include <drone/telemetry_link.h>
 
 #include "airframe.hpp"
 #include "altitude.hpp"
@@ -15,6 +17,7 @@
 #include "estimator.hpp"
 #include "flight_control.hpp"
 #include "mixer.hpp"
+#include "offboard.hpp"
 #include "state.hpp"
 
 LOG_MODULE_REGISTER(drone_fc, LOG_LEVEL_INF);
@@ -53,6 +56,16 @@ struct SensorFrame {
     GroundTruth truth;
 };
 
+// Estimator -> control: det regleringen flyger på, plus filtrens egna
+// skattningar för telemetrin. De skiljer sig när regleringen flyger på
+// facit (CONFIG_DRONE_*_GROUND_TRUTH). NaN = filtret inte initierat.
+struct EstimatorOutput {
+    StateEstimate state;
+    float filter_rpy[3];
+    float filter_altitude_m;
+    float filter_climb_rate_m_s;
+};
+
 // Control -> mixer: önskad kraft/moment i kroppsramen.
 struct ControlOutput {
     mixer::Wrench wrench;
@@ -64,7 +77,7 @@ const mixer::Mixer<kNumMotors> motor_mixer(airframe::kRotors, airframe::kThrustM
                                            airframe::kThrustMaxN);
 
 K_MSGQ_DEFINE(sensor_msgq, sizeof(SensorFrame), 4, alignof(SensorFrame));
-K_MSGQ_DEFINE(state_msgq, sizeof(StateEstimate), 4, alignof(StateEstimate));
+K_MSGQ_DEFINE(state_msgq, sizeof(EstimatorOutput), 4, alignof(EstimatorOutput));
 K_MSGQ_DEFINE(control_msgq, sizeof(ControlOutput), 4, alignof(ControlOutput));
 
 K_SEM_DEFINE(imu_drdy_sem, 0, 1);
@@ -261,7 +274,15 @@ void estimator_thread_fn(void *, void *, void *)
             state.velocity_xy_m_s[0] = frame.truth.vel_m_s[0];
             state.velocity_xy_m_s[1] = frame.truth.vel_m_s[1];
             state.timestamp_us = frame.imu.timestamp_us;
-            k_msgq_put(&state_msgq, &state, K_NO_WAIT);
+
+            EstimatorOutput out{};
+            out.state = state;
+            for (int i = 0; i < 3; i++) {
+                out.filter_rpy[i] = attitude_filter.initialized() ? est_rpy[i] : NAN;
+            }
+            out.filter_altitude_m = altitude_filter.initialized() ? altitude_filter.altitude() : NAN;
+            out.filter_climb_rate_m_s = altitude_filter.initialized() ? altitude_filter.climb_rate() : NAN;
+            k_msgq_put(&state_msgq, &out, K_NO_WAIT);
         }
     }
 }
@@ -335,8 +356,30 @@ mixer::Wrench mixer_test_wrench(const StateEstimate &state)
 commander::Commander flight_commander{commander::Config{}};
 commander::Mission mission{commander::Mission::Config{}};
 control::FlightController flight_controller{control::default_config()};
+offboard::Receiver offboard_receiver{offboard::Config{}};
 bool control_was_active = false;
 int64_t last_control_us = 0;
+
+// Nya paket från planeraren, mottagna nu (FC-tid). Offboard-transporten
+// finns bara när den är konfigurerad (i sim: UDP).
+void poll_offboard(int64_t now_us)
+{
+#ifdef CONFIG_DRONE_OFFBOARD_UDP
+    struct offboard_packet pkt;
+    while (k_msgq_get(&offboard_msgq, &pkt, K_NO_WAIT) == 0) {
+        const offboard::Packet p = {{pkt.velocity_xy[0], pkt.velocity_xy[1]}, pkt.altitude_m, pkt.yaw_rad};
+        if (offboard_receiver.receive(p, now_us)) {
+            if (offboard_receiver.received() == 1) {
+                LOG_INF("offboard: första börvärdet");
+            }
+        } else if (offboard_receiver.rejected() % 100 == 1) {
+            LOG_WRN("ogiltigt offboard-paket kastat, %u totalt", offboard_receiver.rejected());
+        }
+    }
+#else
+    ARG_UNUSED(now_us);
+#endif
+}
 
 void log_mode_change(commander::Mode from, commander::Mode to)
 {
@@ -357,12 +400,15 @@ ControlOutput run_commander(const StateEstimate &state)
     const commander::Mode before = flight_commander.mode();
     // Thrusten från förra reglersteget, för landningsdetekteringen.
     const float thrust_n = control_was_active ? flight_controller.thrust_n() : 0.0f;
+    poll_offboard(state.timestamp_us);
+    const commander::OffboardSetpoint sp = offboard_receiver.setpoint(state.timestamp_us);
     commander::Output o = flight_commander.update({state.timestamp_us, state.attitude_rad[0],
                                                    state.attitude_rad[1], state.altitude_m,
-                                                   state.climb_rate_m_s, thrust_n});
+                                                   state.climb_rate_m_s, thrust_n},
+                                                  sp);
     commander::Command cmd;
-    if (IS_ENABLED(CONFIG_DRONE_AUTO_MISSION) && mission.step(state.timestamp_us, o.mode, cmd) &&
-        flight_commander.request(cmd)) {
+    if (IS_ENABLED(CONFIG_DRONE_AUTO_MISSION) &&
+        mission.step(state.timestamp_us, o.mode, cmd, sp.valid) && flight_commander.request(cmd)) {
         o = flight_commander.output();
     }
     log_mode_change(before, o.mode);
@@ -380,10 +426,43 @@ ControlOutput run_commander(const StateEstimate &state)
             dt_s = float(state.timestamp_us - last_control_us) * 1e-6f;
         }
         last_control_us = state.timestamp_us;
-        out.wrench = flight_controller.update(state, o.altitude_setpoint_m, dt_s);
+        const control::Setpoint csp = {o.altitude_setpoint_m,
+                                       {o.velocity_setpoint_m_s[0], o.velocity_setpoint_m_s[1]},
+                                       o.offboard, o.yaw_setpoint_rad};
+        out.wrench = flight_controller.update(state, csp, dt_s);
     }
     control_was_active = o.control_active;
     return out;
+}
+
+// Ett telemetripaket per reglersteg (telemetry_link.h), före motorpaketet.
+void send_telemetry(const EstimatorOutput &est, const ControlOutput &out)
+{
+#ifdef CONFIG_DRONE_TELEMETRY_UDP
+    const commander::Output o = flight_commander.output();
+    struct telemetry_packet pkt = {};
+    pkt.timestamp_us = uint64_t(est.state.timestamp_us);
+    pkt.mode = uint8_t(o.mode);
+    pkt.fault = uint8_t(flight_commander.fault());
+    pkt.flags = uint8_t((out.motors_armed ? TELEMETRY_FLAG_ARMED : 0) |
+                        (IS_ENABLED(CONFIG_DRONE_ATTITUDE_GROUND_TRUTH) ? TELEMETRY_FLAG_ATTITUDE_GT : 0) |
+                        (IS_ENABLED(CONFIG_DRONE_ALTITUDE_GROUND_TRUTH) ? TELEMETRY_FLAG_ALTITUDE_GT : 0));
+    for (int i = 0; i < 3; i++) {
+        pkt.filter_rpy[i] = est.filter_rpy[i];
+    }
+    pkt.filter_altitude_m = est.filter_altitude_m;
+    pkt.filter_climb_rate_m_s = est.filter_climb_rate_m_s;
+    pkt.altitude_setpoint_m = o.altitude_setpoint_m;
+    pkt.velocity_setpoint_xy[0] = o.velocity_setpoint_m_s[0];
+    pkt.velocity_setpoint_xy[1] = o.velocity_setpoint_m_s[1];
+    pkt.yaw_setpoint_rad = o.yaw_setpoint_rad;
+    pkt.thrust_n = o.control_active ? flight_controller.thrust_n() : 0.0f;
+    pkt.climb_setpoint_m_s = o.control_active ? flight_controller.climb_setpoint_m_s() : 0.0f;
+    telemetry_send(&pkt);
+#else
+    ARG_UNUSED(est);
+    ARG_UNUSED(out);
+#endif
 }
 
 // Väntar på state från estimatorn. Kommer inget inom
@@ -392,10 +471,11 @@ ControlOutput run_commander(const StateEstimate &state)
 // vänta på nästa sample.
 void control_thread_fn(void *, void *, void *)
 {
-    StateEstimate state;
+    EstimatorOutput est;
+    const StateEstimate &state = est.state;
     int64_t last_log_us = -kLogPeriodUs;
     while (true) {
-        if (k_msgq_get(&state_msgq, &state, K_MSEC(CONFIG_DRONE_SENSOR_TIMEOUT_MS)) != 0) {
+        if (k_msgq_get(&state_msgq, &est, K_MSEC(CONFIG_DRONE_SENSOR_TIMEOUT_MS)) != 0) {
             const commander::Mode before = flight_commander.mode();
             const commander::Output o = flight_commander.sensor_timeout();
             if (o.mode != before) {
@@ -416,6 +496,10 @@ void control_thread_fn(void *, void *, void *)
                     log_int(o.altitude_setpoint_m * 1000), log_int(state.climb_rate_m_s * 1000),
                     log_int(state.velocity_xy_m_s[0] * 1000), log_int(state.velocity_xy_m_s[1] * 1000),
                     o.control_active ? log_int(flight_controller.thrust_n() * 1000) : 0);
+            if (o.offboard) {
+                LOG_INF("offboard: vsp=[%d %d] mm/s yaw_sp=%d mrad", log_int(o.velocity_setpoint_m_s[0] * 1000),
+                        log_int(o.velocity_setpoint_m_s[1] * 1000), log_int(o.yaw_setpoint_rad * 1000));
+            }
         }
 
         ControlOutput out{};
@@ -426,6 +510,7 @@ void control_thread_fn(void *, void *, void *)
             out.wrench = mixer_test_wrench(state);
         } else {
             out = run_commander(state);
+            send_telemetry(est, out);
         }
         k_msgq_put(&control_msgq, &out, K_NO_WAIT);
     }

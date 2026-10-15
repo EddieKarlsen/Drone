@@ -5,12 +5,14 @@
 // Zephyr-beroenden.
 //
 //   höjd:     alt_sp -P-> vz_sp -PI-> acc -> thrust = m·(g + acc) / cos(tilt)
-//   hastighet: v_xy_sp = 0 -PI-> acc_xy (värld) -> roll/pitch_sp (begränsad)
+//   hastighet: v_xy_sp -PI-> acc_xy (värld) -> roll/pitch_sp (begränsad)
 //   attityd:   (roll, pitch, yaw)_sp -P-> rate_sp (begränsad)
 //   rate:      rate_sp -PID-> moment (Nm)
 //
 // Den yttre loopen ger börvärde till den inre, så den inre (rate) måste
-// vara snabbast. Hastighetsloopen håller drönaren stilla i x/y men inte
+// vara snabbast. Hastighetsbörvärdet är 0 (stå still), utom i OFFBOARD där
+// planeraren sätter det, och yaw-börvärdet. Hastighetsloopen håller
+// drönaren stilla i x/y men inte
 // på en position: den kan glida lite under transienter (positionshållning
 // hör till fas 3). I-delen tar upp ett konstant lutningsfel (fel i
 // attitydskattningen, vind), som annars ger en konstant glidhastighet.
@@ -43,6 +45,14 @@ struct Config {
 // motorfördröjning och verifierade i closed-loop-testet (tests/control).
 Config default_config();
 
+// Börvärden för ett reglersteg.
+struct Setpoint {
+    float altitude_m;
+    float velocity_xy_m_s[2];  // världsram
+    bool has_yaw;              // false: håll den låsta kursen
+    float yaw_rad;             // ny kurs, som sedan gäller tills nästa
+};
+
 // Vinkel till [-π, π].
 float wrap_pi(float a);
 
@@ -55,6 +65,8 @@ public:
     void reset(float yaw_setpoint_rad);
 
     // Ett reglersteg. dt_s från sim-tid; dt <= 0 ger förra utsignalen.
+    mixer::Wrench update(const StateEstimate &s, const Setpoint &sp, float dt_s);
+    // Stå still på höjden med låst kurs (hastighet 0).
     mixer::Wrench update(const StateEstimate &s, float altitude_setpoint_m, float dt_s);
 
     // Senaste börvärden (för loggning).

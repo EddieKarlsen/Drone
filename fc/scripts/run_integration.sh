@@ -7,7 +7,7 @@
 #   fc/scripts/run_integration.sh
 #   fc/scripts/run_integration.sh -k lockstep
 #
-# Portarna 5601/5602 måste vara lediga (Isaac/fake_sim får inte köra).
+# Portarna 5601–5605 måste vara lediga (Isaac/fake_sim får inte köra).
 set -euo pipefail
 
 FC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

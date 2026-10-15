@@ -20,13 +20,22 @@ på kroppen -- ARL-roboten tar fyra separata rotor-thrust-kommandon, vilket
 mixer_thread_fn). Rotorordningen är back_left, back_right, front_left,
 front_right -- se sim/README.md för layouten enligt allocation_matrix.
 
+Med --offboard-altitude spelar skriptet även planerare (bridge.OffboardScript):
+ett fast börvärde i sim-tid i --offboard-duration sekunder räknat från att FC:n
+går till OFFBOARD, så att varje körning flyger samma sak. --record spelar in
+körningen (flight_record.py), och ab_run.py kör hela A/B-matrisen.
+
 USD-modellen streamas från NVIDIAs publika cloud-Nucleus första gången
 (kräver internet), cachas sedan lokalt av Kit.
 """
 
 import argparse
+import math
+import pathlib
 
-from bridge import DEFAULT_CMD_PORT, DEFAULT_STATE_PORT, Barometer, Lockstep, SimBridge
+import course as course_mod
+import flight_record
+from bridge import DEFAULT_CMD_PORT, DEFAULT_STATE_PORT, Barometer, Lockstep, OffboardLink, OffboardScript, SimBridge
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description="Drone hover-loop (fas 1)")
@@ -44,6 +53,17 @@ parser.add_argument(
 )
 parser.add_argument("--baro-sigma", type=float, default=0.5, help="Barometerns brus i meter (vitt, 25 Hz)")
 parser.add_argument("--baro-drift", type=float, default=0.3, help="Barometerns drift i meter (standardavvikelse)")
+course_group = parser.add_mutually_exclusive_group()
+course_group.add_argument("--course", help="Hinderbana att spawna, JSON från course.py")
+course_group.add_argument("--course-seed", type=int, help="Generera en hinderbana med det här seedet")
+parser.add_argument("--course-difficulty", type=float, default=0.5, help="Svårighetsgrad för --course-seed, 0..1")
+offboard_group = parser.add_argument_group("skriptad planerare (OFFBOARD)")
+offboard_group.add_argument("--offboard-altitude", type=float, help="höjd över marken vid arm, m (slår på planeraren)")
+offboard_group.add_argument("--offboard-vx", type=float, default=0.0, help="hastighet i x (världsram), m/s")
+offboard_group.add_argument("--offboard-vy", type=float, default=0.0, help="hastighet i y (världsram), m/s")
+offboard_group.add_argument("--offboard-yaw-deg", type=float, default=0.0, help="kurs i grader från x-axeln")
+offboard_group.add_argument("--offboard-duration", type=float, default=8.0, help="sekunder i OFFBOARD (sim-tid)")
+flight_record.add_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 
@@ -73,6 +93,42 @@ ground_cfg.func("/World/ground", ground_cfg)
 light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
 light_cfg.func("/World/Light", light_cfg)
 
+# Färger per hindertyp, samma som course_preview.py.
+COURSE_COLORS = {"gate": (0.91, 0.35, 0.05), "wall": (0.29, 0.31, 0.34), "pillar": (0.10, 0.44, 0.76),
+                 "filler": (0.68, 0.71, 0.74), "pad": (0.18, 0.62, 0.27)}
+
+
+def spawn_course(crs: course_mod.Course):
+    """Hindren som statiska kolliderare (kollision men ingen rigid body).
+
+    Plattorna är bara visuella: drönaren spawnar ovanför startplattan och
+    ska landa på marken, inte på en 2 cm hög låda.
+    """
+    for n, o in enumerate(crs.obstacles):
+        material = sim_utils.PreviewSurfaceCfg(diffuse_color=COURSE_COLORS.get(o.tag, (0.5, 0.5, 0.5)))
+        collision = None if o.tag == "pad" else sim_utils.CollisionPropertiesCfg()
+        if o.kind == "box":
+            cfg = sim_utils.CuboidCfg(size=o.size, visual_material=material, collision_props=collision)
+            orientation = (math.cos(o.yaw / 2), 0.0, 0.0, math.sin(o.yaw / 2))  # (w, x, y, z) kring z
+        else:
+            cfg = sim_utils.CylinderCfg(radius=o.radius, height=o.height, axis="Z", visual_material=material,
+                                        collision_props=collision)
+            orientation = None
+        cfg.func(f"/World/Course/{o.tag}_{n}", cfg, translation=o.center, orientation=orientation)
+    print(f"[bana] seed {crs.seed}, svårighet {crs.difficulty:g}: {len(crs.gates)} öppningar, "
+          f"{len(crs.obstacles)} hinder, {crs.reference_path[-1].s:.0f} m", flush=True)
+
+
+course = None
+if args.course:
+    course = course_mod.Course.from_json(pathlib.Path(args.course).read_text())
+elif args.course_seed is not None:
+    course = course_mod.generate(args.course_seed, args.course_difficulty)
+if course is not None:
+    spawn_course(course)
+    # Bakom startplattan, med blicken längs första raksträckan.
+    sim.set_camera_view(eye=(-4.0, -2.0, 3.0), target=(6.0, 0.0, 1.0))
+
 # Spawna över marken (default 0.3 m) istället för cfg-defaulten (0,0,0) för
 # att inte starta interpenetrerad med marken.
 init_state = ARL_ROBOT_1_CFG.init_state.replace(pos=(0.0, 0.0, args.spawn_height))
@@ -89,7 +145,14 @@ sim.reset()
 thrust_min, thrust_max = thruster_cfg.thrust_range
 bridge = SimBridge(cmd_port=args.cmd_port, state_port=args.state_port)
 lockstep = Lockstep(bridge, args.lockstep_timeout)
-barometer = Barometer(noise_sigma_m=args.baro_sigma, drift_sigma_m=args.baro_drift)
+barometer = Barometer(noise_sigma_m=args.baro_sigma, drift_sigma_m=args.baro_drift, seed=args.seed)
+offboard_script = None
+offboard_link = None
+if args.offboard_altitude is not None:
+    offboard_script = OffboardScript((args.offboard_vx, args.offboard_vy), args.offboard_altitude,
+                                     math.radians(args.offboard_yaw_deg), args.offboard_duration)
+    offboard_link = OffboardLink()
+session = flight_record.Session(args, "isaac", offboard_script)
 # Motor-index i FC:ns duty-paket = index i den här listan.
 print(f"[bridge] thruster-ordning: {robot.thruster_names}", flush=True)
 # Massa och tröghet behövs för att dimensionera PID:en (hover-thrust = m·g).
@@ -145,7 +208,11 @@ try:
             vel_w = (data.root_pos_w - prev_pos_w) / sim_dt
         prev_quat_w = quat_w.clone()
         prev_pos_w = data.root_pos_w.clone()
-        # Barometern före state-paketet, så att FC:n har den när steget körs.
+        # Planeraren och barometern före state-paketet, så att FC:n har dem
+        # när steget körs.
+        sp = session.offboard_setpoint(sim_time_us)
+        if sp is not None:
+            offboard_link.send(sim_time_us, *sp)
         pressure_pa = barometer.sample(sim_time_us, data.root_pos_w[0, 2].item())
         if pressure_pa is not None:
             bridge.send_baro(sim_time_us, pressure_pa)
@@ -159,6 +226,10 @@ try:
         )
         # Vänta på FC:ns svar innan nästa fysiksteg (bara om FC:n är ansluten).
         lockstep.wait()
+        if session.step(sim_time_us, to_list(data.root_pos_w), to_list(vel_w),
+                        (*to_list(quat_w[:, 1:]), quat_w[0, 0].item())):
+            print("[sim] uppdraget är slut", flush=True)
+            break
 
         if step_count % 20 == 0:
             altitude = data.root_pos_w[0, 2].item()
@@ -173,6 +244,7 @@ try:
 except KeyboardInterrupt:
     print("\n[sim] avbruten med Ctrl+C", flush=True)
 finally:
+    session.finish()
     # Vanlig close() hänger (100 % CPU i close_stage, Isaac Sim 5.1 med
     # ARL-roboten, se PROJECT_GOALS.md fas 2). Ingen data behöver sparas vid
     # avslut, så hoppa över städningen. Körs även vid Ctrl+C och exceptions.

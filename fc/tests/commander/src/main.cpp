@@ -32,11 +32,12 @@ struct Rig {
     float alt = 0.0f;
     float vz = 0.0f;
     float thrust = kHoverN;
+    commander::OffboardSetpoint sp{};  // planerarens börvärde, ogiltigt som default
 
     commander::Output step(int64_t dt_us = kDtUs)
     {
         t_us += dt_us;
-        return c.update({t_us, roll, pitch, alt, vz, thrust});
+        return c.update({t_us, roll, pitch, alt, vz, thrust}, sp);
     }
     commander::Output run(int64_t duration_us)
     {
@@ -59,6 +60,11 @@ struct Rig {
         alt = 1.0f;  // perfekt regulator: står på målhöjden när rampen når dit
         run(3000000);
         zassert_equal(c.mode(), Mode::kHover);
+    }
+    // Ett giltigt börvärde: 1,5 m över marken, på väg mot +x, kurs 90°.
+    void offboard_on()
+    {
+        sp = {true, {1.0f, -0.5f}, 1.5f, float(M_PI) / 2.0f};
     }
 };
 
@@ -452,6 +458,155 @@ ZTEST(commander, test_repeated_faults_restart_healthy_timer)
     zassert_equal(r.c.mode(), Mode::kDisarmed);
 }
 
+// --- Offboard ----------------------------------------------------------------
+
+ZTEST(commander, test_offboard_only_from_hover_with_setpoint)
+{
+    Rig r;
+    r.offboard_on();
+    r.step();
+    zassert_false(r.c.request(Command::kOffboard), "DISARMED");
+    r.arm();
+    zassert_false(r.c.request(Command::kOffboard), "IDLE");
+    zassert_true(r.c.request(Command::kTakeoff));
+    r.step();
+    zassert_false(r.c.request(Command::kOffboard), "TAKEOFF");
+    r.alt = 1.0f;
+    r.run(3000000);
+    zassert_equal(r.c.mode(), Mode::kHover);
+    r.sp.valid = false;
+    r.step();
+    zassert_false(r.c.request(Command::kOffboard), "HOVER utan börvärde");
+    r.offboard_on();
+    r.step();
+    zassert_true(r.c.request(Command::kOffboard));
+    zassert_equal(r.c.mode(), Mode::kOffboard);
+    zassert_false(r.c.request(Command::kOffboard), "redan i OFFBOARD");
+}
+
+// I OFFBOARD styr planeraren: hastighet och yaw går rakt igenom, och höjden
+// räknas från markhöjden vid arm (barometern ger en godtycklig offset).
+ZTEST(commander, test_offboard_output_follows_setpoint)
+{
+    Rig r;
+    r.alt = 0.4f;  // markhöjden enligt höjdfiltret
+    r.arm();
+    zassert_true(r.c.request(Command::kTakeoff));
+    r.alt = 1.4f;
+    r.run(3000000);
+    zassert_equal(r.c.mode(), Mode::kHover);
+    r.offboard_on();
+    r.step();
+    zassert_true(r.c.request(Command::kOffboard));
+
+    const commander::Output o = r.step();
+    zassert_equal(o.mode, Mode::kOffboard);
+    zassert_true(o.motors_armed);
+    zassert_true(o.control_active);
+    zassert_true(o.offboard);
+    zassert_within(o.velocity_setpoint_m_s[0], 1.0f, kTol);
+    zassert_within(o.velocity_setpoint_m_s[1], -0.5f, kTol);
+    zassert_within(o.yaw_setpoint_rad, float(M_PI) / 2.0f, kTol);
+    zassert_within(o.altitude_setpoint_m, 0.4f + 1.5f, kTol);
+
+    // Ett nytt börvärde gäller direkt.
+    r.sp.altitude_m = 2.0f;
+    r.sp.velocity_xy_m_s[0] = 0.0f;
+    const commander::Output o2 = r.step();
+    zassert_within(o2.altitude_setpoint_m, 0.4f + 2.0f, kTol);
+    zassert_within(o2.velocity_setpoint_m_s[0], 0.0f, kTol);
+}
+
+// Utanför OFFBOARD ska planeraren inte kunna styra, även om den skickar.
+ZTEST(commander, test_no_offboard_output_outside_offboard)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.offboard_on();
+    const commander::Output o = r.step();
+    zassert_equal(o.mode, Mode::kHover);
+    zassert_false(o.offboard);
+    zassert_within(o.velocity_setpoint_m_s[0], 0.0f, kTol);
+    zassert_within(o.velocity_setpoint_m_s[1], 0.0f, kTol);
+    zassert_within(o.altitude_setpoint_m, 1.0f, kTol);
+}
+
+// Tappade börvärden: tillbaka till HOVER på uppmätt höjd, motorerna på.
+ZTEST(commander, test_offboard_lost_returns_to_hover)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.offboard_on();
+    r.step();
+    zassert_true(r.c.request(Command::kOffboard));
+    r.alt = 1.3f;  // på väg mot 1,5 m
+    r.step();
+    r.sp.valid = false;
+    const commander::Output o = r.step();
+    zassert_equal(o.mode, Mode::kHover);
+    zassert_true(o.motors_armed);
+    zassert_true(o.control_active);
+    zassert_false(o.offboard);
+    zassert_within(o.altitude_setpoint_m, 1.3f, kTol);
+    zassert_within(o.velocity_setpoint_m_s[0], 0.0f, kTol);
+    zassert_equal(r.c.fault(), Fault::kNone);
+}
+
+ZTEST(commander, test_land_from_offboard)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.offboard_on();
+    r.step();
+    zassert_true(r.c.request(Command::kOffboard));
+    r.alt = 1.5f;
+    r.step();
+    zassert_true(r.c.request(Command::kLand));
+    const commander::Output o = r.step();
+    zassert_equal(o.mode, Mode::kLand);
+    zassert_false(o.offboard);
+    zassert_true(o.altitude_setpoint_m < 1.5f, "rampar ner från uppmätt höjd");
+}
+
+ZTEST(commander, test_failsafe_in_offboard)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.offboard_on();
+    r.step();
+    zassert_true(r.c.request(Command::kOffboard));
+    r.roll = 70.0f * kDeg;
+    r.run(300000);
+    zassert_equal(r.c.mode(), Mode::kFailsafe);
+    zassert_equal(r.c.fault(), Fault::kTilt);
+    zassert_false(r.c.output().motors_armed);
+    zassert_false(r.c.output().offboard);
+}
+
+ZTEST(commander, test_sensor_timeout_in_offboard)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.offboard_on();
+    r.step();
+    zassert_true(r.c.request(Command::kOffboard));
+    const commander::Output o = r.c.sensor_timeout();
+    zassert_equal(o.mode, Mode::kFailsafe);
+    zassert_false(o.motors_armed);
+}
+
+ZTEST(commander, test_disarm_in_offboard)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.offboard_on();
+    r.step();
+    zassert_true(r.c.request(Command::kOffboard));
+    zassert_true(r.c.request(Command::kDisarm));
+    zassert_equal(r.c.mode(), Mode::kDisarmed);
+    zassert_false(r.c.output().motors_armed);
+}
+
 // --- Mission -----------------------------------------------------------------
 
 namespace {
@@ -469,7 +624,7 @@ int run_mission(Rig &r, Mission &m, int64_t duration_us)
             r.thrust = o.altitude_setpoint_m < 0.0f ? kGroundN : kHoverN;
         }
         Command cmd;
-        if (m.step(r.t_us, r.c.mode(), cmd) && r.c.request(cmd) && cmd == Command::kArm) {
+        if (m.step(r.t_us, r.c.mode(), cmd, r.sp.valid) && r.c.request(cmd) && cmd == Command::kArm) {
             arms++;
         }
     }
@@ -534,4 +689,76 @@ ZTEST(commander, test_mission_retries_arm)
     zassert_equal(run_mission(r, m, 3000000), 0);
     r.roll = 0.0f;
     zassert_equal(run_mission(r, m, 100000), 1);
+}
+
+// Med börvärden lämnar uppdraget över till planeraren så fort HOVER nås,
+// och landar inte så länge planeraren styr.
+ZTEST(commander, test_mission_hands_over_to_offboard)
+{
+    Rig r;
+    Mission m{Mission::Config{}};
+    r.offboard_on();
+    run_mission(r, m, 6000000);
+    zassert_equal(r.c.mode(), Mode::kOffboard);
+    run_mission(r, m, 20000000);
+    zassert_equal(r.c.mode(), Mode::kOffboard, "landar inte medan planeraren styr");
+    zassert_false(m.done());
+}
+
+// Börvärdena tar slut: HOVER, och landning efter hover_time_us som vanligt.
+ZTEST(commander, test_mission_lands_after_offboard)
+{
+    Rig r;
+    Mission m{Mission::Config{}};
+    r.offboard_on();
+    run_mission(r, m, 10000000);
+    zassert_equal(r.c.mode(), Mode::kOffboard);
+    r.sp.valid = false;
+    run_mission(r, m, 4000000);
+    zassert_equal(r.c.mode(), Mode::kHover, "hover-tiden räknas från när planeraren slutade");
+    const int arms = run_mission(r, m, 12000000);
+    zassert_equal(arms, 0);
+    zassert_true(m.done());
+    zassert_equal(r.c.mode(), Mode::kDisarmed);
+    zassert_equal(r.c.fault(), Fault::kNone);
+}
+
+// Planeraren kan komma tillbaka under hover-tiden.
+ZTEST(commander, test_mission_offboard_can_resume)
+{
+    Rig r;
+    Mission m{Mission::Config{}};
+    r.offboard_on();
+    run_mission(r, m, 8000000);
+    r.sp.valid = false;
+    run_mission(r, m, 2000000);
+    zassert_equal(r.c.mode(), Mode::kHover);
+    r.offboard_on();
+    run_mission(r, m, 100000);
+    zassert_equal(r.c.mode(), Mode::kOffboard);
+}
+
+// Börvärden innan HOVER ändrar inget: uppdraget armar och stiger som vanligt.
+ZTEST(commander, test_mission_offboard_waits_for_hover)
+{
+    Rig r;
+    Mission m{Mission::Config{}};
+    r.offboard_on();
+    run_mission(r, m, 3500000);
+    zassert_equal(r.c.mode(), Mode::kTakeoff);
+}
+
+// Planeraren landar själv: uppdraget följer med till DISARMED.
+ZTEST(commander, test_mission_follows_land_from_offboard)
+{
+    Rig r;
+    Mission m{Mission::Config{}};
+    r.offboard_on();
+    run_mission(r, m, 8000000);
+    zassert_equal(r.c.mode(), Mode::kOffboard);
+    zassert_true(r.c.request(Command::kLand));
+    r.sp.valid = false;
+    run_mission(r, m, 10000000);
+    zassert_true(m.done());
+    zassert_equal(r.c.mode(), Mode::kDisarmed);
 }

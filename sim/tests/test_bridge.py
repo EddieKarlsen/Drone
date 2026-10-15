@@ -22,7 +22,7 @@ FC_DIR = REPO_DIR / "fc"
 
 # --- Kontrakt mot FC-sidan ---------------------------------------------------
 
-C_TYPES = {"uint64_t": "Q", "float": "f"}
+C_TYPES = {"uint64_t": "Q", "uint8_t": "B", "float": "f"}
 
 
 def c_struct_fields(source: str, name: str) -> list[tuple[str, str, int]]:
@@ -60,6 +60,123 @@ def test_baro_format_matches_sim_baro_struct():
     assert "<" + "".join(C_TYPES[t] for t, _, _ in fields) == bridge.BARO_FMT
     size = int(re.search(r"#define SIM_BARO_PACKET_SIZE (\d+)", source).group(1))
     assert size == bridge.BARO_SIZE == 12
+
+
+def test_offboard_format_matches_offboard_link():
+    source = (FC_DIR / "include" / "drone" / "offboard_link.h").read_text()
+    fields = c_struct_fields(source, "offboard_packet")
+    assert [name for _, name, _ in fields] == ["timestamp_us", "velocity_xy", "altitude_m", "yaw_rad"]
+    # En typ per värde, så att "2f" + "f" + "f" jämförs med "4f".
+    c_types = [C_TYPES[t] for t, _, n in fields for _ in range(n)]
+    py_types = [t for n, t in re.findall(r"(\d*)([a-zA-Z])", bridge.OFFBOARD_FMT) for _ in range(int(n or 1))]
+    assert c_types == py_types
+    size = int(re.search(r"#define OFFBOARD_PACKET_SIZE (\d+)", source).group(1))
+    assert size == bridge.OFFBOARD_SIZE == 24
+    # OffboardLink.send packar i parameterordning, som C-structen.
+    params = list(inspect.signature(bridge.OffboardLink.send).parameters)[1:]
+    assert params == ["timestamp_us", "velocity_xy", "altitude_m", "yaw_rad"]
+
+
+def test_offboard_port_matches_kconfig():
+    kconfig = (FC_DIR / "Kconfig").read_text()
+    port = re.search(r"config DRONE_OFFBOARD_UDP_PORT\n.*?default (\d+)", kconfig, re.S)
+    assert int(port.group(1)) == bridge.DEFAULT_OFFBOARD_PORT
+
+
+def test_offboard_link_sends_packet():
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx.bind(("127.0.0.1", 0))
+    rx.settimeout(1.0)
+    link = bridge.OffboardLink(port=rx.getsockname()[1])
+    try:
+        link.send(1234, (0.5, -0.25), 1.5, 0.3)
+        data = rx.recv(64)
+    finally:
+        link.close()
+        rx.close()
+    assert len(data) == 24
+    t, vx, vy, alt, yaw = struct.unpack(bridge.OFFBOARD_FMT, data)
+    assert t == 1234
+    assert (vx, vy, alt) == (0.5, -0.25, 1.5)
+    assert yaw == pytest.approx(0.3)
+
+
+def expand_fmt(fmt: str) -> list[str]:
+    """En typ per värde: "<Q2f" -> ["Q", "f", "f"]."""
+    return [t for n, t in re.findall(r"(\d*)([a-zA-Z])", fmt) for _ in range(int(n or 1))]
+
+
+@pytest.fixture(scope="module")
+def telemetry_header():
+    return (FC_DIR / "include" / "drone" / "telemetry_link.h").read_text()
+
+
+def test_telemetry_format_matches_telemetry_link(telemetry_header):
+    fields = c_struct_fields(telemetry_header, "telemetry_packet")
+    # Reservbyten packas som utfyllnad (x) på Python-sidan.
+    c_types = ["x" if name == "reserved" else C_TYPES[t] for t, name, n in fields for _ in range(n)]
+    assert c_types == expand_fmt(bridge.TELEMETRY_FMT)
+    size = int(re.search(r"#define TELEMETRY_PACKET_SIZE (\d+)", telemetry_header).group(1))
+    assert size == bridge.TELEMETRY_SIZE == 56
+    # Telemetry.unpack lägger fälten i C-structens ordning.
+    names = [name for _, name, _ in fields if name != "reserved"]
+    assert names == list(bridge.Telemetry._fields)
+
+
+def test_telemetry_flags_match_telemetry_link(telemetry_header):
+    flags = {k: int(v, 16) for k, v in re.findall(r"#define TELEMETRY_FLAG_(\w+)\s+(0x[0-9a-fA-F]+)", telemetry_header)}
+    assert flags == {"ARMED": bridge.FLAG_ARMED, "ATTITUDE_GT": bridge.FLAG_ATTITUDE_GT,
+                     "ALTITUDE_GT": bridge.FLAG_ALTITUDE_GT}
+
+
+def test_mode_names_match_commander():
+    src = (FC_DIR / "src" / "commander.hpp").read_text()
+    body = re.search(r"enum class Mode : uint8_t \{(.*?)\};", src).group(1)
+    names = tuple(m.strip()[1:].upper() for m in body.split(","))
+    assert names == bridge.MODE_NAMES
+
+
+def test_telemetry_port_matches_kconfig():
+    kconfig = (FC_DIR / "Kconfig").read_text()
+    port = re.search(r"config DRONE_TELEMETRY_UDP_PORT\n.*?default (\d+)", kconfig, re.S)
+    assert int(port.group(1)) == bridge.DEFAULT_TELEMETRY_PORT
+
+
+def test_telemetry_receiver_decodes_packets():
+    rx = bridge.TelemetryReceiver(port=0)
+    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        addr = rx._sock.getsockname()
+        for t in (10_000, 20_000):
+            tx.sendto(struct.pack(bridge.TELEMETRY_FMT, t, 4, bridge.FLAG_ARMED | bridge.FLAG_ALTITUDE_GT, 0,
+                                  0.1, -0.2, 0.3, 1.5, -0.25, 1.6, 0.5, 0.0, 1.57, 12.2, 0.4), addr)
+        tx.sendto(b"\x00" * 7, addr)  # fel storlek: kastas
+        time.sleep(0.05)
+        got = rx.drain()
+    finally:
+        tx.close()
+        rx.close()
+    assert [p.timestamp_us for p in got] == [10_000, 20_000]
+    p = got[-1]
+    assert rx.latest == p
+    assert p.mode == "OFFBOARD"
+    assert p.flags == bridge.FLAG_ARMED | bridge.FLAG_ALTITUDE_GT
+    assert p.filter_rpy == pytest.approx((0.1, -0.2, 0.3))
+    assert (p.filter_altitude_m, p.filter_climb_rate_m_s, p.altitude_setpoint_m) == pytest.approx((1.5, -0.25, 1.6))
+    assert p.velocity_setpoint_xy == pytest.approx((0.5, 0.0))
+    assert (p.yaw_setpoint_rad, p.thrust_n, p.climb_setpoint_m_s) == pytest.approx((1.57, 12.2, 0.4))
+
+
+# Planeraren skickar från start, och tiden räknas från första steget i OFFBOARD.
+def test_offboard_script_times_from_offboard():
+    script = bridge.OffboardScript((0.5, 0.0), 1.5, 0.3, duration_s=2.0)
+    sp = ((0.5, 0.0), 1.5, 0.3)
+    assert script.setpoint(0, None) == sp
+    assert script.setpoint(5_000_000, "HOVER") == sp
+    assert script.setpoint(6_000_000, "OFFBOARD") == sp
+    assert script.setpoint(7_990_000, "OFFBOARD") == sp
+    assert script.setpoint(8_000_000, "OFFBOARD") is None
+    assert script.setpoint(9_000_000, "HOVER") is None
 
 
 def test_state_size():

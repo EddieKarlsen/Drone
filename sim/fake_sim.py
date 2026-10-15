@@ -10,13 +10,22 @@ motor mappas som i launch_hover_env.py (linjärt över ARL-robotens
 thrust_range), och motorerna har samma fördröjning som i Isaac (första
 ordningen på varvtalet, √thrust). Massan är ARL-robotens. Det räcker för
 att flyga höjdloopen och uppdraget, men inte för att tuna attityd.
+
+Med --offboard-altitude spelar den även en enkel planerare: mellan
+--offboard-start och --offboard-end (sim-tid) skickas ett offboard-börvärde
+(höjd över marken, hastighet 0, yaw 0) varje steg. Då går FC:n från HOVER
+till OFFBOARD och tillbaka. Bara höjden märks, eftersom modellen är vertikal.
+
+--record <katalog> spelar in körningen med FC:ns telemetri (flight_record.py),
+och --stop-when-done avslutar när uppdraget är slut.
 """
 
 import argparse
 import math
 import time
 
-from bridge import DEFAULT_CMD_PORT, DEFAULT_STATE_PORT, Barometer, Lockstep, SimBridge
+import flight_record
+from bridge import DEFAULT_CMD_PORT, DEFAULT_STATE_PORT, Barometer, Lockstep, OffboardLink, SimBridge
 
 GRAVITY = 9.81
 THRUST_MIN_N, THRUST_MAX_N = 0.1, 10.0  # ARL_ROBOT_1_THRUSTER.thrust_range
@@ -34,11 +43,17 @@ parser.add_argument("--no-wait-for-fc", action="store_true", help="börja stega 
 parser.add_argument("--baro-sigma", type=float, default=0.5, help="barometerns brus i meter (vitt, 25 Hz)")
 parser.add_argument("--baro-drift", type=float, default=0.3, help="barometerns drift i meter (standardavvikelse)")
 parser.add_argument("--realtime", action="store_true", help="sov så att sim-tid följer väggklockan")
+parser.add_argument("--offboard-altitude", type=float, help="skicka offboard-börvärde: höjd över marken i meter")
+parser.add_argument("--offboard-start", type=float, default=0.0, help="sim-sekund då börvärdena börjar")
+parser.add_argument("--offboard-end", type=float, default=math.inf, help="sim-sekund då börvärdena slutar")
+flight_record.add_args(parser)
 args = parser.parse_args()
 
 bridge = SimBridge(cmd_port=args.cmd_port, state_port=args.state_port)
 lockstep = Lockstep(bridge, args.lockstep_timeout)
-barometer = Barometer(noise_sigma_m=args.baro_sigma, drift_sigma_m=args.baro_drift)
+barometer = Barometer(noise_sigma_m=args.baro_sigma, drift_sigma_m=args.baro_drift, seed=args.seed)
+offboard = OffboardLink() if args.offboard_altitude is not None else None
+session = flight_record.Session(args, "fake_sim")
 
 z = vz = 0.0
 motor_thrust = [THRUST_MIN_N] * 4
@@ -89,8 +104,14 @@ while not args.duration or sim_time_us < args.duration * 1e6:
     # Accelerometern: stegets medelacceleration, så att den stämmer med
     # hastighetsändringen. Då kommer även stöten vid touchdown med (vz nollas
     # av marken inom ett delsteg), som på en riktig accelerometer.
+    # Börvärdet före state-paketet, så att FC:n har det när steget körs.
+    if offboard and args.offboard_start <= sim_time_us / 1e6 < args.offboard_end:
+        offboard.send(sim_time_us, (0.0, 0.0), args.offboard_altitude, 0.0)
     send_state((vz - vz_before) / args.dt)
     lockstep.wait()
+    if session.step(sim_time_us, (0.0, 0.0, z), (0.0, 0.0, vz), (0.0, 0.0, 0.0, 1.0)):
+        print("[fake_sim] uppdraget är slut", flush=True)
+        break
 
     if step % 100 == 0:
         duty_str = " ".join(f"{d:.2f}" for d in duty)
@@ -100,6 +121,7 @@ while not args.duration or sim_time_us < args.duration * 1e6:
     if args.realtime:
         time.sleep(max(0.0, wall_start + sim_time_us / 1e6 - time.monotonic()))
 
+session.finish()
 wall = time.monotonic() - wall_start
 print(f"[fake_sim] klart: {step} steg, {bridge.cmd_packets} motorpaket från FC, "
       f"{sim_time_us / 1e6:.2f}s sim-tid på {wall:.2f}s väggtid", flush=True)

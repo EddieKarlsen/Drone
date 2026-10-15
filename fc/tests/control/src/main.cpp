@@ -197,6 +197,101 @@ ZTEST(control, test_non_finite_state_gives_finite_wrench)
     }
 }
 
+// --- Börvärde för hastighet och yaw (offboard) ----------------------------------
+
+namespace {
+
+control::Setpoint setpoint(float alt, float vx, float vy, bool has_yaw = false, float yaw = 0.0f)
+{
+    return {alt, {vx, vy}, has_yaw, yaw};
+}
+
+}  // namespace
+
+// Stillastående med ett hastighetsbörvärde: drönaren ska luta mot det.
+// Positiv pitch ger thrust mot +x och negativ roll thrust mot +y (yaw 0).
+ZTEST(control, test_velocity_setpoint_tilts_toward_it)
+{
+    const struct {
+        float vx, vy, yaw;
+        int axis;    // 0 = roll, 1 = pitch
+        float sign;  // förväntat tecken på momentet
+    } cases[] = {
+        {1.0f, 0.0f, 0.0f, 1, +1.0f},
+        {0.0f, 1.0f, 0.0f, 0, -1.0f},
+        // Kurs 90°: världens +x är drönarens högersida (-y i kroppen).
+        {1.0f, 0.0f, float(M_PI) / 2.0f, 0, +1.0f},
+    };
+    for (const auto &c : cases) {
+        control::FlightController fc(control::default_config());
+        fc.reset(c.yaw);
+        StateEstimate s = level();
+        s.attitude_rad[2] = c.yaw;
+        const mixer::Wrench w = fc.update(s, setpoint(1.0f, c.vx, c.vy), kDt);
+        zassert_true(w.torque_nm[c.axis] * c.sign > 0.0f, "sp=(%f, %f) yaw=%f axel %d: %f",
+                     double(c.vx), double(c.vy), double(c.yaw), c.axis, double(w.torque_nm[c.axis]));
+        zassert_within(w.torque_nm[1 - c.axis], 0.0f, 1e-4f);
+    }
+}
+
+// Rör sig drönaren redan med börvärdet ska hastighetsloopen inte luta den.
+ZTEST(control, test_velocity_setpoint_reached_gives_level)
+{
+    control::FlightController fc(control::default_config());
+    fc.reset(0.0f);
+    StateEstimate s = level();
+    s.velocity_xy_m_s[0] = 1.0f;
+    s.velocity_xy_m_s[1] = -0.5f;
+    const mixer::Wrench w = fc.update(s, setpoint(1.0f, 1.0f, -0.5f), kDt);
+    zassert_within(w.torque_nm[0], 0.0f, 1e-6f);
+    zassert_within(w.torque_nm[1], 0.0f, 1e-6f);
+}
+
+// Den gamla signaturen är hastighet 0 och låst yaw.
+ZTEST(control, test_altitude_only_update_is_zero_velocity_setpoint)
+{
+    control::FlightController a(control::default_config());
+    control::FlightController b(control::default_config());
+    a.reset(0.2f);
+    b.reset(0.2f);
+    StateEstimate s = level(0.8f);
+    s.velocity_xy_m_s[0] = 0.3f;
+    s.velocity_xy_m_s[1] = -0.2f;
+    s.attitude_rad[2] = 0.1f;
+    s.rate_rad_s[0] = 0.5f;
+    for (int i = 0; i < 50; i++) {
+        const mixer::Wrench wa = a.update(s, 1.0f, kDt);
+        const mixer::Wrench wb = b.update(s, setpoint(1.0f, 0.0f, 0.0f), kDt);
+        zassert_within(wa.thrust_n, wb.thrust_n, 1e-6f);
+        for (int k = 0; k < 3; k++) {
+            zassert_within(wa.torque_nm[k], wb.torque_nm[k], 1e-6f);
+        }
+    }
+}
+
+// Ett yaw-börvärde ersätter den låsta kursen, och gäller kvar när
+// börvärdet slutar komma (drönaren håller den kurs den fick sist).
+ZTEST(control, test_yaw_setpoint_replaces_locked_yaw)
+{
+    control::FlightController fc(control::default_config());
+    fc.reset(0.0f);
+    const StateEstimate s = level();
+    zassert_true(fc.update(s, setpoint(1.0f, 0.0f, 0.0f, true, 0.5f), kDt).torque_nm[2] > 0.0f);
+    zassert_true(fc.update(s, 1.0f, kDt).torque_nm[2] > 0.0f, "håller 0,5 rad");
+    zassert_true(fc.update(s, setpoint(1.0f, 0.0f, 0.0f, true, -0.5f), kDt).torque_nm[2] < 0.0f);
+}
+
+ZTEST(control, test_yaw_setpoint_is_wrapped)
+{
+    control::FlightController fc(control::default_config());
+    fc.reset(0.0f);
+    StateEstimate s = level();
+    s.attitude_rad[2] = 179.0f * kDeg;
+    // -179° som 181°: 2° framåt, inte 358° bakåt.
+    const mixer::Wrench w = fc.update(s, setpoint(1.0f, 0.0f, 0.0f, true, 181.0f * kDeg), kDt);
+    zassert_true(w.torque_nm[2] > 0.0f && w.torque_nm[2] < 0.01f, "yaw-moment %f", double(w.torque_nm[2]));
+}
+
 // --- Closed loop: 6-DOF-modell -------------------------------------------------
 //
 // Stel kropp med kvaternion-attityd och gyroskopiska termer, fyra motorer
@@ -383,7 +478,20 @@ struct FlightLog {
     int landed_steps = 0, landed_ok_steps = 0;
     bool failsafe = false;
     bool mission_done = false;
+    // Sista steget i OFFBOARD: verklig position och kurs.
+    bool offboard = false;
+    float offboard_end_pos[3] = {};
+    float offboard_end_yaw_rad = 0.0f;
     commander::Mode final_mode = commander::Mode::kDisarmed;
+    // Kvadratsummor för RMS: höjdfelet i hover (efter 1 s) och
+    // höjdskattningens fel (efter arm). RMS går att jämföra med σ.
+    float hover_alt_sq = 0.0f;
+    int hover_n = 0;
+    float est_alt_sq = 0.0f;
+    int est_alt_n = 0;
+
+    float hover_alt_rms_m() const { return hover_n ? sqrtf(hover_alt_sq / float(hover_n)) : 0.0f; }
+    float est_alt_rms_m() const { return est_alt_n ? sqrtf(est_alt_sq / float(est_alt_n)) : 0.0f; }
 };
 
 // Samma kedja som FC:n: (filter ->) commander + uppdrag -> regulator ->
@@ -393,7 +501,13 @@ struct FlightLog {
 // 25 Hz). Innan det är initierat är höjden NaN, så att commandern inte
 // armar på en höjd som inte finns. Loggen bedömer alltid den verkliga
 // flygningen.
-FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, bool use_baro = false)
+//
+// planner (valfri) spelar companion computer: den får modellens facit och
+// tiden och ger ett offboard-börvärde, som i FC:n kommer från offboard.hpp.
+using Planner = commander::OffboardSetpoint (*)(const Quad &quad, int64_t t_us);
+
+FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, bool use_baro = false,
+                      Planner planner = nullptr)
 {
     estimator::AttitudeFilter filter{estimator::Config{}};
     estimator::AltitudeFilter alt_filter{estimator::AltitudeConfig{}};
@@ -432,10 +546,11 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, boo
             s.altitude_m = alt_filter.initialized() ? alt_filter.altitude() : NAN;
             s.climb_rate_m_s = alt_filter.initialized() ? alt_filter.climb_rate() : NAN;
         }
+        const commander::OffboardSetpoint sp = planner ? planner(quad, t_us) : commander::OffboardSetpoint{};
         commander::Output o = cmdr.update({t_us, s.attitude_rad[0], s.attitude_rad[1], s.altitude_m,
-                                           s.climb_rate_m_s, was_active ? ctrl.thrust_n() : 0.0f});
+                                           s.climb_rate_m_s, was_active ? ctrl.thrust_n() : 0.0f}, sp);
         commander::Command cmd;
-        if (mission.step(t_us, o.mode, cmd) && cmdr.request(cmd)) {
+        if (mission.step(t_us, o.mode, cmd, sp.valid) && cmdr.request(cmd)) {
             o = cmdr.output();
         }
 
@@ -444,7 +559,10 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, boo
             if (!was_active) {
                 ctrl.reset(s.attitude_rad[2]);
             }
-            w = ctrl.update(s, o.altitude_setpoint_m, was_active ? kDt : 0.0f);
+            const control::Setpoint csp = {o.altitude_setpoint_m,
+                                           {o.velocity_setpoint_m_s[0], o.velocity_setpoint_m_s[1]},
+                                           o.offboard, o.yaw_setpoint_rad};
+            w = ctrl.update(s, csp, was_active ? kDt : 0.0f);
         }
         was_active = o.control_active;
 
@@ -487,8 +605,18 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, boo
             }
         }
         if (log.armed_us >= 0 && isfinite(s.altitude_m)) {
-            log.est_alt_err_m = fmaxf(log.est_alt_err_m, fabsf(s.altitude_m - truth.altitude_m));
+            const float err = s.altitude_m - truth.altitude_m;
+            log.est_alt_err_m = fmaxf(log.est_alt_err_m, fabsf(err));
+            log.est_alt_sq += err * err;
+            log.est_alt_n++;
             log.est_vz_err_m_s = fmaxf(log.est_vz_err_m_s, fabsf(s.climb_rate_m_s - truth.climb_rate_m_s));
+        }
+        if (o.mode == commander::Mode::kOffboard) {
+            log.offboard = true;
+            for (int a = 0; a < 3; a++) {
+                log.offboard_end_pos[a] = quad.pos[a];
+            }
+            log.offboard_end_yaw_rad = truth.attitude_rad[2];
         }
         if (o.mode == commander::Mode::kHover) {
             log.reached_hover = true;
@@ -496,7 +624,10 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, boo
                 hover_since_us = t_us;
             }
             if (t_us - hover_since_us > 1000000) {
-                log.hover_alt_err_m = fmaxf(log.hover_alt_err_m, fabsf(truth.altitude_m - o.altitude_setpoint_m));
+                const float err = truth.altitude_m - o.altitude_setpoint_m;
+                log.hover_alt_err_m = fmaxf(log.hover_alt_err_m, fabsf(err));
+                log.hover_alt_sq += err * err;
+                log.hover_n++;
                 log.hover_tilt_rad = fmaxf(log.hover_tilt_rad, tilt);
             }
         }
@@ -505,6 +636,9 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, boo
     log.final_mode = cmdr.mode();
     return log;
 }
+
+void assert_flight(const FlightLog &log, const char *name, float max_yaw_rad, float max_hover_err_m,
+                   float max_alt_m, float max_drift_m);
 
 void check_flight(const FlightLog &log, const char *name, float max_yaw_rad = 5.0f * kDeg,
                   float max_hover_err_m = 0.05f, float max_alt_m = 1.15f, float max_drift_m = 0.5f)
@@ -526,6 +660,12 @@ void check_flight(const FlightLog &log, const char *name, float max_yaw_rad = 5.
                  int(log.landed_alt_max_m * 1000), int(log.landed_vz_max_m_s * 1000),
                  log.landed_steps ? 100 * log.landed_ok_steps / log.landed_steps : 0);
     }
+    assert_flight(log, name, max_yaw_rad, max_hover_err_m, max_alt_m, max_drift_m);
+}
+
+void assert_flight(const FlightLog &log, const char *name, float max_yaw_rad, float max_hover_err_m,
+                   float max_alt_m, float max_drift_m)
+{
     zassert_true(log.mission_done, "%s: uppdraget ska vara klart", name);
     zassert_equal(log.final_mode, commander::Mode::kDisarmed, "%s: slutläge %s", name,
                   commander::mode_name(log.final_mode));
@@ -630,4 +770,207 @@ ZTEST(control, test_closed_loop_mission_with_baro_robust)
     // är i luften ca 1,5 s längre (senare arm, högre hover-höjd vid landning).
     // Utan positionshållning (fas 3) växer glidningen med tiden i luften.
     check_flight(log, "baro robust", 0.005f * 25.0f + 3.0f * kDeg, 0.4f, 1.5f, 0.6f);
+}
+
+// --- Samma scenario över många seeds -------------------------------------------
+//
+// Testerna ovan flyger en enda brusrealisering (rng = 12345). Här flygs
+// samma scenario med kSeeds olika seeds för IMU- och barometerbruset. Varje
+// flygning ska klara samma gränser, och fördelningen över seeds skrivs ut
+// (medel, p95 och sämsta), så att gränserna kan sättas efter den i stället
+// för efter ett enda utfall. Höjdskattningens RMS ska stämma med
+// brusanalysen i altitude.hpp (σ_h ≈ 12 cm vid σ_baro = 0,5 m).
+
+namespace {
+
+constexpr int kSeeds = 20;
+
+struct Spread {
+    float v[kSeeds];
+    int n = 0;
+
+    void add(float x) { v[n++] = x; }
+    float mean() const
+    {
+        float sum = 0.0f;
+        for (int i = 0; i < n; i++) {
+            sum += v[i];
+        }
+        return sum / float(n);
+    }
+    // p95 som i sim/flight_record.py: det ceil(0,95·n):te minsta värdet.
+    float p95() const
+    {
+        float s[kSeeds];
+        for (int i = 0; i < n; i++) {
+            s[i] = v[i];
+        }
+        for (int i = 1; i < n; i++) {  // insättningssortering, n är litet
+            for (int j = i; j > 0 && s[j - 1] > s[j]; j--) {
+                const float t = s[j];
+                s[j] = s[j - 1];
+                s[j - 1] = t;
+            }
+        }
+        return s[int(ceilf(0.95f * float(n))) - 1];
+    }
+    float worst() const
+    {
+        float w = v[0];
+        for (int i = 1; i < n; i++) {
+            w = fmaxf(w, v[i]);
+        }
+        return w;
+    }
+    void print(const char *name, const char *what) const
+    {
+        TC_PRINT("%s, %d seeds: %s medel %d, p95 %d, sämsta %d mm\n", name, n, what, int(mean() * 1000),
+                 int(p95() * 1000), int(worst() * 1000));
+    }
+};
+
+struct SeedSweep {
+    Spread hover_rms, hover_max, est_rms, est_max, drift;
+};
+
+FlightLog sweep_logs[kSeeds];
+
+template <typename Setup>
+SeedSweep sweep(const char *name, Setup setup, float max_yaw_rad, float max_drift_m)
+{
+    // Fördelningen skrivs ut före kontrollerna, så att en seed som inte
+    // klarar gränserna syns i sitt sammanhang.
+    SeedSweep r;
+    for (int i = 0; i < kSeeds; i++) {
+        Quad quad;
+        setup(quad);
+        quad.rng = 1000u + uint32_t(i) * 7919u;
+        const FlightLog &log = sweep_logs[i] = fly_mission(quad, 25.0f, true, true);
+        r.hover_rms.add(log.hover_alt_rms_m());
+        r.hover_max.add(log.hover_alt_err_m);
+        r.est_rms.add(log.est_alt_rms_m());
+        r.est_max.add(log.est_alt_err_m);
+        r.drift.add(log.drift_xy_m);
+    }
+    r.hover_rms.print(name, "höjdfel i hover, RMS:");
+    r.hover_max.print(name, "höjdfel i hover, max:");
+    r.est_rms.print(name, "höjdskattning, RMS:");
+    r.est_max.print(name, "höjdskattning, max:");
+    r.drift.print(name, "glidning i x/y:");
+    for (int i = 0; i < kSeeds; i++) {
+        assert_flight(sweep_logs[i], name, max_yaw_rad, 0.4f, 1.5f, max_drift_m);
+    }
+    return r;
+}
+
+}  // namespace
+
+// Barometer σ = 0,5 m, som test_closed_loop_mission_with_baro.
+ZTEST(control, test_closed_loop_mission_with_baro_seeds)
+{
+    const SeedSweep r = sweep("baro", [](Quad &) {}, 5.0f * kDeg, 0.5f);
+    // RMS över hela flygningen jämfört med σ_h ≈ 12 cm från analysen.
+    zassert_true(r.est_rms.mean() > 0.06f && r.est_rms.mean() < 0.18f, "höjdskattning RMS %f",
+                 double(r.est_rms.mean()));
+}
+
+// Avvikande modell, gyrobias och barometerdrift, som
+// test_closed_loop_mission_with_baro_robust.
+//
+// Glidningsgränsen är satt efter fördelningen, inte efter ett utfall:
+// 2026-10-15 gav 20 seeds medel 541, p95 640 och sämsta 664 mm, så 0,6 m
+// från enkeltestet (502 mm med rng = 12345) klarar inte 4 av 20. Glidningen
+// kommer av gyrobiasen och växer med tiden i luften tills positionen hålls
+// (fas 3). 0,75 m = sämsta plus ca 10 %.
+ZTEST(control, test_closed_loop_mission_with_baro_robust_seeds)
+{
+    sweep("baro robust", [](Quad &quad) {
+        quad.mass_kg = 1.2f * airframe::kMassKg;
+        quad.tau_up_s = 0.1f;
+        quad.disturbance_nm[0] = 0.05f;
+        quad.disturbance_nm[1] = -0.05f;
+        quad.gyro_bias[0] = 0.02f;
+        quad.gyro_bias[1] = -0.015f;
+        quad.gyro_bias[2] = 0.005f;
+        quad.gyro_noise = 0.01f;
+        quad.accel_noise = 0.2f;
+        quad.baro_drift_m_s = 0.005f;
+    }, 0.005f * 25.0f + 3.0f * kDeg, 0.75f);
+}
+
+// --- Offboard: en planerare med facit flyger drönaren -------------------------
+//
+// Som companion computer med facit: P på positionsfelet ger ett
+// hastighetsbörvärde (begränsat), mot en punkt 3 m bort och 0,5 m upp,
+// med kursen 90°. Planeraren skickar mellan 6 och 16 s. Sedan svävar
+// drönaren 5 s och landar (uppdraget).
+
+namespace {
+
+constexpr float kTarget[3] = {3.0f, 2.0f, 1.5f};
+constexpr float kTargetYaw = float(M_PI) / 2.0f;
+
+commander::OffboardSetpoint goto_planner(const Quad &quad, int64_t t_us)
+{
+    if (t_us < 6000000 || t_us >= 16000000) {
+        return {};
+    }
+    float v[2] = {0.8f * (kTarget[0] - quad.pos[0]), 0.8f * (kTarget[1] - quad.pos[1])};
+    const float speed = sqrtf(v[0] * v[0] + v[1] * v[1]);
+    if (speed > 1.5f) {
+        v[0] *= 1.5f / speed;
+        v[1] *= 1.5f / speed;
+    }
+    return {true, {v[0], v[1]}, kTarget[2], kTargetYaw};
+}
+
+void check_offboard_flight(const FlightLog &log, const Quad &quad, const char *name, float max_end_err_m,
+                           float max_alt_err_m)
+{
+    const float end_err = sqrtf(powf(log.offboard_end_pos[0] - kTarget[0], 2.0f) +
+                                powf(log.offboard_end_pos[1] - kTarget[1], 2.0f));
+    const float landed_err = sqrtf(powf(quad.pos[0] - kTarget[0], 2.0f) + powf(quad.pos[1] - kTarget[1], 2.0f));
+    TC_PRINT("%s: slut på offboard: fel %d mm i x/y, höjd %d mm, kurs %d mrad; landad %d mm från "
+             "målet; max lutning %d mrad, topp %d mm\n",
+             name, int(end_err * 1000), int(log.offboard_end_pos[2] * 1000),
+             int(log.offboard_end_yaw_rad * 1000), int(landed_err * 1000), int(log.max_tilt_rad * 1000),
+             int(log.max_alt_m * 1000));
+    zassert_true(log.offboard, "%s: kom aldrig till OFFBOARD", name);
+    zassert_false(log.failsafe, "%s: failsafe", name);
+    zassert_true(log.mission_done, "%s: uppdraget ska vara klart", name);
+    zassert_equal(log.final_mode, commander::Mode::kDisarmed, "%s: slutläge %s", name,
+                  commander::mode_name(log.final_mode));
+    zassert_true(end_err < max_end_err_m, "%s: nådde inte målet", name);
+    zassert_true(fabsf(log.offboard_end_yaw_rad - kTargetYaw) < 5.0f * kDeg, "%s: kurs", name);
+    zassert_true(landed_err < 0.5f, "%s: gled efter offboard", name);
+    zassert_true(log.max_tilt_rad < 20.0f * kDeg, "%s: lutning", name);
+    zassert_true(log.max_alt_m < kTarget[2] + max_alt_err_m, "%s: översläng i höjd", name);
+}
+
+}  // namespace
+
+ZTEST(control, test_closed_loop_offboard_goto)
+{
+    Quad quad;
+    const FlightLog log = fly_mission(quad, 30.0f, false, false, goto_planner);
+    check_offboard_flight(log, quad, "offboard", 0.1f, 0.25f);
+    zassert_true(fabsf(log.offboard_end_pos[2] - kTarget[2]) < 0.05f, "höjd");
+}
+
+// Hela skattningen i loopen (attityd- och höjdfilter, barometer med brus).
+// Höjden är skattad, så den verkliga höjden avviker som i hover (±0,3 m).
+//
+// Gränsen i x/y är lös med avsikt. Under acceleration i sidled mäter
+// accelerometern bara thrusten, och attitydfiltret drar då skattningen mot
+// "plant" (se estimator.hpp, begränsningar): mitt i accelerationen är
+// felet 70–90 mrad. Regulatorn lutar för mycket, hastigheten slår över
+// (1,9 m/s mot börvärdet 1,25) och positionen svänger in långsamt runt
+// målet (±0,4 m, period ca 4 s). Uppmätt 2026-10-13: 156 mm från målet när
+// planeraren slutar, 278 mm efter landningen. Utan filtret: 24 mm.
+ZTEST(control, test_closed_loop_offboard_goto_with_filters)
+{
+    Quad quad;
+    const FlightLog log = fly_mission(quad, 30.0f, true, true, goto_planner);
+    check_offboard_flight(log, quad, "offboard filter", 0.5f, 0.5f);
+    zassert_true(fabsf(log.offboard_end_pos[2] - kTarget[2]) < 0.4f, "höjd");
 }

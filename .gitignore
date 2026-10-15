@@ -43,5 +43,5 @@ log/
 *~
 .DS_Store
 
-
+*.png
 NEXT_STEPS.md

@@ -23,7 +23,28 @@ Wire-protokoll (little-endian):
   FC -> sim, port 5602. Skickas av drone,sim-pwm (fc/drivers/sim_pwm.c):
     float  duty[4]           0..1 per motor, i robotens thruster-ordning
 
+  planerare -> FC, port 5604, 24 byte. Tas emot av fc/drivers/offboard_udp.c
+  och används i läget OFFBOARD (fc/src/commander.hpp):
+    uint64 timestamp_us      avsändarens tid (bara för loggning)
+    float  velocity_xy[2]    m/s, världsram
+    float  altitude_m        m över markhöjden vid arm
+    float  yaw_rad           världsram, från x-axeln
+  FC:n lyder bara i OFFBOARD, som uppdraget går till från HOVER när det
+  finns börvärden. Slutar de komma (0,5 s) går FC:n tillbaka till HOVER.
+
+  FC -> sim, port 5605, 56 byte, ett per reglersteg. Skickas av
+  fc/drivers/telemetry_udp.c, format i fc/include/drone/telemetry_link.h:
+    uint64 timestamp_us      samma sim-tid som state-paketet
+    uint8  mode, flags, fault, reserved
+    float  filter_rpy[3], filter_altitude_m, filter_climb_rate_m_s
+    float  altitude_setpoint_m, velocity_setpoint_xy[2], yaw_setpoint_rad
+    float  thrust_n, climb_setpoint_m_s
+  Filtrens värden skickas även när regleringen flyger på facit, och flags
+  säger vad den använde. Används för inspelning (flight_record.py).
+
 Ramar: världen är Isaac Sims Z-upp, kroppsramen är robotens egen.
+
+Offboard-länken ingår inte i lockstep: planeraren skickar när den vill.
 
 Lockstep: FC:n svarar med exakt ett motorpaket per state-paket (hela
 pipelinen drivs av IMU:ns DRDY). Sim:en kan därför vänta på svaret innan
@@ -38,6 +59,7 @@ import random
 import select
 import socket
 import struct
+from typing import NamedTuple
 
 STATE_FMT = "<Q4f3f3f3f3f"
 STATE_SIZE = struct.calcsize(STATE_FMT)
@@ -51,9 +73,26 @@ BARO_FMT = "<Qf"
 BARO_SIZE = struct.calcsize(BARO_FMT)
 assert BARO_SIZE == 12
 
+OFFBOARD_FMT = "<Q4f"
+OFFBOARD_SIZE = struct.calcsize(OFFBOARD_FMT)
+assert OFFBOARD_SIZE == 24
+
+TELEMETRY_FMT = "<QBBBx3f3f2f3f"
+TELEMETRY_SIZE = struct.calcsize(TELEMETRY_FMT)
+assert TELEMETRY_SIZE == 56
+
+# commander::Mode i fc/src/commander.hpp, i samma ordning.
+MODE_NAMES = ("DISARMED", "IDLE", "TAKEOFF", "HOVER", "OFFBOARD", "LAND", "FAILSAFE")
+# TELEMETRY_FLAG_* i telemetry_link.h.
+FLAG_ARMED = 0x01
+FLAG_ATTITUDE_GT = 0x02
+FLAG_ALTITUDE_GT = 0x04
+
 DEFAULT_STATE_PORT = 5601
 DEFAULT_CMD_PORT = 5602
 DEFAULT_BARO_PORT = 5603
+DEFAULT_OFFBOARD_PORT = 5604
+DEFAULT_TELEMETRY_PORT = 5605
 
 # Standardatmosfären (ISA) under 11 km. FC:n räknar tillbaka med samma
 # formel (pressure_to_altitude i fc/src/altitude.hpp).
@@ -162,6 +201,99 @@ class SimBridge:
             self._state_sock.sendto(packet, self._baro_addr)
         except OSError:
             pass
+
+
+class OffboardLink:
+    """Planerarens sida: skickar offboard-börvärden till FC:n (best-effort UDP)."""
+
+    def __init__(self, port: int = DEFAULT_OFFBOARD_PORT, host: str = "127.0.0.1"):
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._addr = (host, port)
+
+    def send(self, timestamp_us: int, velocity_xy, altitude_m: float, yaw_rad: float):
+        packet = struct.pack(OFFBOARD_FMT, timestamp_us, *velocity_xy, altitude_m, yaw_rad)
+        try:
+            self._sock.sendto(packet, self._addr)
+        except OSError:
+            pass
+
+    def close(self):
+        self._sock.close()
+
+
+class Telemetry(NamedTuple):
+    """Ett telemetripaket från FC:n, avkodat (se TELEMETRY_FMT)."""
+
+    timestamp_us: int
+    mode: str
+    flags: int
+    fault: int
+    filter_rpy: tuple[float, float, float]
+    filter_altitude_m: float
+    filter_climb_rate_m_s: float
+    altitude_setpoint_m: float
+    velocity_setpoint_xy: tuple[float, float]
+    yaw_setpoint_rad: float
+    thrust_n: float
+    climb_setpoint_m_s: float
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "Telemetry":
+        v = struct.unpack(TELEMETRY_FMT, data)
+        mode = MODE_NAMES[v[1]] if v[1] < len(MODE_NAMES) else f"MODE{v[1]}"
+        return cls(v[0], mode, v[2], v[3], tuple(v[4:7]), v[7], v[8], v[9], tuple(v[10:12]), v[12], v[13], v[14])
+
+
+class TelemetryReceiver:
+    """Tar emot FC:ns telemetri (icke-blockerande). Tappade paket är ok."""
+
+    def __init__(self, port: int = DEFAULT_TELEMETRY_PORT, host: str = "127.0.0.1"):
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.setblocking(False)
+        self._sock.bind((host, port))
+        self.latest: Telemetry | None = None
+
+    def drain(self) -> list[Telemetry]:
+        """Alla paket som kommit sedan förra anropet, äldst först."""
+        out = []
+        while True:
+            try:
+                data, _ = self._sock.recvfrom(TELEMETRY_SIZE + 1)
+            except BlockingIOError:
+                return out
+            if len(data) == TELEMETRY_SIZE:
+                out.append(Telemetry.unpack(data))
+                self.latest = out[-1]
+
+    def close(self):
+        self._sock.close()
+
+
+class OffboardScript:
+    """Skriptad planerare i sim-tid, för reproducerbara jämförelser.
+
+    Skickar samma börvärde (hastighet i världsram, höjd över marken vid
+    arm, kurs) varje steg från start, så att uppdraget går till OFFBOARD
+    när HOVER nås. Tiden räknas från första steget i OFFBOARD (enligt
+    telemetrin), och efter duration_s slutar börvärdena. Då flyger varje
+    variant lika länge i OFFBOARD, oavsett när den armade. Kräver
+    telemetrin: utan den slutar börvärdena aldrig.
+    """
+
+    def __init__(self, velocity_xy, altitude_m: float, yaw_rad: float, duration_s: float):
+        self.velocity_xy = tuple(velocity_xy)
+        self.altitude_m = altitude_m
+        self.yaw_rad = yaw_rad
+        self.duration_us = int(duration_s * 1e6)
+        self.start_us: int | None = None
+
+    def setpoint(self, timestamp_us: int, mode: str | None):
+        """(velocity_xy, altitude_m, yaw_rad) att skicka nu, eller None."""
+        if self.start_us is None and mode == "OFFBOARD":
+            self.start_us = timestamp_us
+        if self.start_us is not None and timestamp_us - self.start_us >= self.duration_us:
+            return None
+        return self.velocity_xy, self.altitude_m, self.yaw_rad
 
 
 class Lockstep:

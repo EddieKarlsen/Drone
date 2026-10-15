@@ -98,7 +98,16 @@ void FlightController::reset(float yaw_setpoint_rad)
 
 mixer::Wrench FlightController::update(const StateEstimate &s, float altitude_setpoint_m, float dt_s)
 {
+    return update(s, Setpoint{altitude_setpoint_m, {0.0f, 0.0f}, false, 0.0f}, dt_s);
+}
+
+mixer::Wrench FlightController::update(const StateEstimate &s, const Setpoint &sp, float dt_s)
+{
     mixer::Wrench w{};
+    const float altitude_setpoint_m = sp.altitude_m;
+    if (sp.has_yaw) {
+        yaw_sp_ = sp.yaw_rad;  // felet wrappas nedan
+    }
 
     // Höjd: P på positionen ger vz-börvärde, PI på vz ger acceleration.
     climb_sp_ = clamp(cfg_.altitude_kp * (altitude_setpoint_m - s.altitude_m),
@@ -113,8 +122,8 @@ mixer::Wrench FlightController::update(const StateEstimate &s, float altitude_se
     // Hastighet: önskad acceleration i världen, roterad till drönarens
     // kurs. Kroppens z är upp: positiv pitch lutar thrusten mot +x och
     // positiv roll mot -y.
-    const float acc_x = velocity_[0].update(0.0f, s.velocity_xy_m_s[0], dt_s);
-    const float acc_y = velocity_[1].update(0.0f, s.velocity_xy_m_s[1], dt_s);
+    const float acc_x = velocity_[0].update(sp.velocity_xy_m_s[0], s.velocity_xy_m_s[0], dt_s);
+    const float acc_y = velocity_[1].update(sp.velocity_xy_m_s[1], s.velocity_xy_m_s[1], dt_s);
     const float cy = cosf(s.attitude_rad[2]);
     const float sy = sinf(s.attitude_rad[2]);
     const float acc_fwd = cy * acc_x + sy * acc_y;

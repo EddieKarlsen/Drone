@@ -4,12 +4,12 @@
 // Commander: flyglägen (state machine) och failsafe. Ren C++ utan
 // Zephyr-beroenden, som mixern och PID:en.
 //
-//            Arm              Takeoff          nått höjd
-// DISARMED ------> IDLE ---------------> TAKEOFF ---------> HOVER
-//    ^              |                       |                 |
-//    |   Disarm     |          Land         v       Land      |
-//    +--------------+ <------ landad ----- LAND <-------------+
-//    |
+//            Arm              Takeoff          nått höjd         Offboard
+// DISARMED ------> IDLE ---------------> TAKEOFF ---------> HOVER <--------> OFFBOARD
+//    ^              |                       |                 |   börvärdena    |
+//    |   Disarm     |          Land         v       Land      |   tar slut      |
+//    +--------------+ <------ landad ----- LAND <-------------+-----------------+
+//    |                                                                Land
 //    +-- sensorer friska i 1 s --- FAILSAFE <-- fel i valfritt armerat läge
 //
 // Failsafe (motorerna av, låst tills sensorerna varit friska i
@@ -24,6 +24,14 @@
 // stället för att försöka landa.
 //
 // Disarm accepteras i alla lägen (nödstopp).
+//
+// OFFBOARD: en process utanför FC:n (companion computer, planeraren) styr
+// med hastighet i x/y, höjd och yaw (OffboardSetpoint). Nås bara från HOVER
+// och bara med ett giltigt börvärde. Slutar börvärdena komma (offboard.hpp
+// avgör det) går commandern tillbaka till HOVER på uppmätt höjd, i stället
+// för att stänga av motorerna: drönaren håller sig stilla och kan landas.
+// Failsafe gäller som i alla armerade lägen. Höjden är relativ markhöjden
+// vid arm, så att planeraren inte behöver känna till barometerns offset.
 //
 // Landningsdetektering: i LAND rampas höjdbörvärdet nedåt förbi marken, så
 // regulatorn begär hela tiden att sjunka. Landad = "begär nedåt men rör sig
@@ -40,8 +48,8 @@
 
 namespace commander {
 
-enum class Mode : uint8_t { kDisarmed, kIdle, kTakeoff, kHover, kLand, kFailsafe };
-enum class Command : uint8_t { kArm, kTakeoff, kLand, kDisarm };
+enum class Mode : uint8_t { kDisarmed, kIdle, kTakeoff, kHover, kOffboard, kLand, kFailsafe };
+enum class Command : uint8_t { kArm, kTakeoff, kOffboard, kLand, kDisarm };
 enum class Fault : uint8_t { kNone, kSensorTimeout, kSensorGap, kSensorInvalid, kTilt };
 
 const char *mode_name(Mode m);
@@ -74,19 +82,33 @@ struct Sample {
     float thrust_n;  // regulatorns senaste totala thrust (0 om inaktiv)
 };
 
+// Börvärde från planeraren, redan kontrollerat och begränsat (offboard.hpp).
+struct OffboardSetpoint {
+    bool valid;                 // false: inget börvärde, eller för gammalt
+    float velocity_xy_m_s[2];   // världsram
+    float altitude_m;           // över markhöjden vid arm
+    float yaw_rad;              // världsram, från x-axeln
+};
+
 struct Output {
     Mode mode;
     bool motors_armed;    // false: motorerna av, mixern förbigås
     bool control_active;  // regulatorerna ska köras
     float altitude_setpoint_m;
+    // Bara i OFFBOARD: hastighet och yaw från planeraren. Annars är
+    // hastigheten 0 och regulatorn håller sin låsta yaw.
+    bool offboard;
+    float velocity_setpoint_m_s[2];
+    float yaw_setpoint_rad;
 };
 
 class Commander {
 public:
     explicit Commander(const Config &cfg) : cfg_(cfg) {}
 
-    // Ett nytt sample: failsafe-kontroller och lägesövergångar.
-    Output update(const Sample &s);
+    // Ett nytt sample: failsafe-kontroller och lägesövergångar. offboard är
+    // planerarens börvärde vid samma tid (valid = false om det inte finns).
+    Output update(const Sample &s, const OffboardSetpoint &offboard = {});
 
     // Inget sample på för länge (väggklocka). Sensorerna räknas som borta.
     Output sensor_timeout();
@@ -119,10 +141,16 @@ private:
     bool tilted_ = false;
     int64_t tilted_since_us_ = 0;
     int64_t landed_us_ = 0;  // landningstimern, se ovan
+    OffboardSetpoint offboard_{};  // från senaste update()
 };
 
 // Fas 1-uppdraget: arm -> takeoff -> hover -> land, en gång, styrt av
 // sim-tid. Avbryts permanent av failsafe eller disarm utanför LAND.
+//
+// Finns det offboard-börvärden i HOVER lämnar uppdraget över till
+// planeraren (OFFBOARD). När de tar slut är drönaren tillbaka i HOVER, och
+// uppdraget landar efter hover_time_us som vanligt. Utan planerare blir
+// uppdraget alltså detsamma som i fas 1.
 class Mission {
 public:
     struct Config {
@@ -134,11 +162,12 @@ public:
     explicit Mission(const Config &cfg) : cfg_(cfg) {}
 
     // Ett steg. Returnerar true och sätter cmd om något ska begäras.
-    bool step(int64_t timestamp_us, Mode mode, Command &cmd);
+    // offboard_available: det finns ett giltigt offboard-börvärde.
+    bool step(int64_t timestamp_us, Mode mode, Command &cmd, bool offboard_available = false);
     bool done() const { return stage_ == Stage::kDone; }
 
 private:
-    enum class Stage : uint8_t { kWaitArm, kIdle, kClimb, kHover, kLand, kDone };
+    enum class Stage : uint8_t { kWaitArm, kIdle, kClimb, kHover, kOffboard, kLand, kDone };
 
     Config cfg_;
     Stage stage_ = Stage::kWaitArm;

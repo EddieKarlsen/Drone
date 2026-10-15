@@ -104,14 +104,19 @@ multilib och är verifierad fungerande.
   estimator-tråden och ger regleringen höjd och vz.
 - `src/state.hpp`: `StateEstimate`, `quat_to_euler` och `world_up_in_body`.
 - `src/commander.hpp/.cpp`: flyglägen (DISARMED, IDLE, TAKEOFF, HOVER,
-  LAND, FAILSAFE), failsafe och fas 1-uppdraget. Diagram och regler står
+  OFFBOARD, LAND, FAILSAFE), failsafe och fas 1-uppdraget. Diagram och regler står
   överst i headern. Ren C++.
+- `src/offboard.hpp/.cpp`: offboard-börvärden från planeraren. Kastar
+  NaN/inf, begränsar fart (2 m/s) och höjd (0,3–5 m över marken), wrappar
+  yaw och avgör timeout (0,5 s) i FC:ns egen tid. Ren C++.
 - `src/pid.hpp/.cpp`: PID för kaskaden. Anti-windup, D på mätvärdet med
   valfritt lågpass, skydd mot NaN, dt ≤ 0 och glapp. Ren C++.
 - `tests/`: ztest-sviter, se "Tester".
 - `scripts/run_tests.sh`: kör enhetstesterna med twister och sanitizers.
 - `scripts/run_integration.sh`: bygger FC:n med sanitizers och kör
   `../sim/tests` mot den.
+- `scripts/build_ab_variants.sh`: bygger FC:n med all facit, bara
+  attityden från facit och utan facit, för `../sim/ab_run.py`.
 - `scripts/ncs_env.sh`: NCS-miljön (`source fc/scripts/ncs_env.sh` för
   att få `west` och toolchainens `python3` med pytest i skalet).
 - `drivers/sim_imu.c` (`drone,sim-imu`): tar emot sim-state över UDP.
@@ -120,6 +125,15 @@ multilib och är verifierad fungerande.
 - `drivers/sim_baro.c` (`drone,sim-baro`): tar emot tryck över UDP
   (25 Hz, utanför lockstep) och ger `SENSOR_CHAN_PRESS` i kPa. Ger
   `-ENODATA` från `sample_fetch` när inget nytt sampel har kommit.
+- `drivers/offboard_udp.c` (`CONFIG_DRONE_OFFBOARD_UDP`, port 5604): tar
+  emot offboard-paket och lägger dem i `offboard_msgq`
+  (`include/drone/offboard_link.h`). Bara transport, ingen tolkning. På
+  hårdvara byts den mot en UART-länk som fyller samma kö.
+- `drivers/telemetry_udp.c` (`CONFIG_DRONE_TELEMETRY_UDP`, port 5605):
+  skickar ett telemetripaket per reglersteg till sim:en (läge, börvärden,
+  thrust och filtrens skattningar, `include/drone/telemetry_link.h`).
+  Används för inspelning och A/B-jämförelser (`../sim/README.md`). Ingen
+  lyssnare är ok.
 - `drivers/sim_pwm.c` (`drone,sim-pwm`): skickar motor-duty
   (pulse/period) över UDP när sista kanalen skrivs.
 - `boards/native_sim_native_64.{overlay,conf}`: kopplar in sim-drivrutinerna
@@ -180,11 +194,24 @@ fc/scripts/run_tests.sh -s drone.fc.pid  # en svit
   (modellens IMU med brus och, i det robusta fallet, gyrobias). Tre
   fall har även höjdfiltret i loopen (barometer brusfri, σ = 0,5 m, och
   robust med drift), och skriver ut höjdskattningens fel och tiderna för
-  arm, landning, touchdown och disarm.
+  arm, landning, touchdown och disarm. Två closed-loop-tester flyger i
+  OFFBOARD: en planerare med facit flyger till en punkt 3,6 m bort och
+  0,5 m upp med kursen 90°, utan och med filtren i loopen. Två tester
+  flyger barometerscenarierna (nominellt och robust) med 20 seeds för
+  bruset, skriver ut fördelningen (medel, p95, sämsta) av höjdfel,
+  höjdskattningens RMS och glidning, och kräver att varje seed klarar
+  gränserna. Uppmätt 2026-10-15: höjdskattningens RMS i snitt 122 mm (teori
+  σ_h ≈ 12 cm), och glidningen i det robusta fallet 541/640/664 mm
+  (medel/p95/sämsta). Enkeltestets gräns på 0,6 m var alltså satt efter en
+  enda seed.
 - `tests/commander/`: arm-villkor, takeoff/landning och
   landningsdetekteringen (oberoende av höjden, tål vz-brus), varje failsafe
   (timeout, glapp, NaN, lutning), att failsafe låser sig och att
-  uppdraget aldrig armar om. Mutationskontrollerade som PID:en.
+  uppdraget aldrig armar om. OFFBOARD: bara från HOVER med börvärde,
+  tillbaka till HOVER när börvärdena tar slut, landning och failsafe
+  därifrån, och att uppdraget lämnar över och tar tillbaka. Mutationskontrollerade som PID:en.
+- `tests/offboard/`: offboard-mottagaren (giltighet, timeout, kastade
+  paket, fart- och höjdgräns, yaw-wrap). Mutationskontrollerad.
 - `tests/pid/`: PID:en (P/I/D var för sig, anti-windup, D på mätvärdet,
   D-filter, skydd mot NaN, dt ≤ 0 och glapp). Den innehåller också ett
   closed-loop-test av rate-loopen mot en modell med drönarens tröghet,
@@ -216,8 +243,9 @@ lockstep 1:1, giltig duty i [0, 1], att ogiltiga paket (NaN/inf/för
 stora värden) kastas och att FC:n klarar extrem men giltig data. Hela
 uppdraget flygs på höjdfiltret mot `fake_sim.py`, både utan barometerbrus
 (skattningsfel under 20 mm) och med σ = 0,5 m. FC:n får inte arma utan
-barometer. Ett sanitizer-fynd i
-FC-loggen räknas som fel. Portarna 5601–5603 måste vara lediga.
+barometer. Telemetrin, inspelningen och `ab_run.py` testas också.
+Ett sanitizer-fynd i FC-loggen räknas som fel. Portarna 5601–5605
+måste vara lediga.
 
 ```sh
 fc/scripts/run_integration.sh
@@ -256,6 +284,28 @@ för ett höjdvillkor. Touchdown till disarm tar 1,5–2,5 s, eftersom
 regulatorn först ska trycka ner thrusten. Verifierat i Isaac 2026-10-08
 (höjd från facit, före inkopplingen av filtret): touchdown vid t ≈ 13,2 s, thrust 6,65 N en sekund
 senare och disarm efter ca 1,6 s, samma som i closed-loop-testet.
+
+**OFFBOARD:** en planerare utanför FC:n (companion computer) skickar
+hastighet i x/y (världsram), höjd över markhöjden vid arm och yaw på port
+5604 (format i `../sim/bridge.py`). Uppdraget går till OFFBOARD när det
+finns ett giltigt börvärde i HOVER, men aldrig före. FC:n behåller
+ansvaret för stabilitet och failsafe och tar bara emot börvärden, som
+PX4:s offboard-läge. Slutar börvärdena komma (0,5 s i FC-tid) går FC:n
+tillbaka till HOVER på uppmätt höjd, och uppdraget landar efter
+hover-tiden (5 s). Utan planerare flyger uppdraget alltså som i fas 1.
+Statusloggen visar börvärdet en gång per sekund
+(`offboard: vsp=[x y] mm/s yaw_sp=... mrad`).
+
+Hastighet och inte position som börvärde: kaskaden har redan en
+hastighetsloop, medan en positionsloop kräver en positionsskattning som
+inte finns utan facit.
+
+**Känd begränsning:** under acceleration i sidled mäter accelerometern
+bara thrusten, och attitydfiltret drar skattningen mot "plant" (70–90
+mrad fel mitt i accelerationen, se `src/estimator.hpp`). Med filtret i
+loopen slår hastigheten över (1,9 m/s mot 1,25) och positionen svänger in
+långsamt (±0,4 m). Med attityd från facit når drönaren målet på 24 mm.
+Se `tests/control`, `test_closed_loop_offboard_goto_with_filters`.
 
 Failsafe stänger av motorerna och låser sig tills sensorerna varit friska
 i 1 s. Därefter krävs en ny arm, och uppdraget armar inte om. Utlösare:

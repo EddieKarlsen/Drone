@@ -15,9 +15,12 @@ target_sources(app PRIVATE
   src/flight_control.cpp
   src/main.cpp
   src/mixer.cpp
+  src/offboard.cpp
   src/pid.cpp
 )
 
 target_sources_ifdef(CONFIG_DRONE_SIM_IMU app PRIVATE drivers/sim_imu.c)
 target_sources_ifdef(CONFIG_DRONE_SIM_BARO app PRIVATE drivers/sim_baro.c)
 target_sources_ifdef(CONFIG_DRONE_SIM_PWM app PRIVATE drivers/sim_pwm.c)
+target_sources_ifdef(CONFIG_DRONE_OFFBOARD_UDP app PRIVATE drivers/offboard_udp.c)
+target_sources_ifdef(CONFIG_DRONE_TELEMETRY_UDP app PRIVATE drivers/telemetry_udp.c)

@@ -8,10 +8,11 @@ miljövariabeln DRONE_FC_EXE, annars hoppas testerna över. Enklast:
 
 som bygger FC:n med ASan/UBSan och kör alla tester i sim/tests.
 
-Portarna är de fasta från devicetree (5601/5602), så Isaac eller
-fake_sim.py får inte köra samtidigt.
+Portarna är de fasta från devicetree och Kconfig (5601–5605), så Isaac
+eller fake_sim.py får inte köra samtidigt.
 """
 
+import json
 import math
 import os
 import re
@@ -328,6 +329,83 @@ def test_mission_flies_against_fake_sim(fc):
     assert sp == 1000
 
 
+# --- Offboard ----------------------------------------------------------------
+#
+# Planeraren skickar hastighet, höjd och yaw på port 5604. FC:n lyder bara i
+# OFFBOARD, som uppdraget går till från HOVER när det finns börvärden.
+
+
+@pytest.fixture
+def offboard_link():
+    link = bridge.OffboardLink()
+    yield link
+    link.close()
+
+
+# fake_sim.py spelar planerare: 1,5 m över marken mellan 0 och 10 s.
+# Uppdraget går till OFFBOARD när HOVER nås, tillbaka till HOVER när
+# börvärdena slutar, och landar efter hover-tiden som vanligt.
+def test_offboard_mission_against_fake_sim(fc):
+    out = subprocess.run([sys.executable, str(SIM_DIR / "fake_sim.py"), "--duration", "26",
+                          "--baro-sigma", "0", "--baro-drift", "0",
+                          "--offboard-altitude", "1.5", "--offboard-end", "10"],
+                         capture_output=True, text=True, timeout=90)
+    assert out.returncode == 0, out.stderr
+    log = fc.log()
+    modes = re.findall(r"läge (\w+) -> (\w+)", log)
+    assert modes == [("DISARMED", "IDLE"), ("IDLE", "TAKEOFF"), ("TAKEOFF", "HOVER"),
+                     ("HOVER", "OFFBOARD"), ("OFFBOARD", "HOVER"), ("HOVER", "LAND"),
+                     ("LAND", "DISARMED")], modes
+    assert "offboard: första börvärdet" in log
+    assert "offboard: vsp=[0 0] mm/s yaw_sp=0 mrad" in log
+
+    # Statusloggen (alt=<skattad>/<börvärde> mm): i OFFBOARD är börvärdet 1,5 m
+    # över markhöjden, och drönaren når dit.
+    offboard = [(int(a), int(sp)) for a, sp in re.findall(r"OFFBOARD rpy=\S+ \S+ \S+ mrad alt=(-?\d+)/(-?\d+) mm", log)]
+    assert len(offboard) >= 3, log
+    ground = offboard[0][1] - 1500
+    assert abs(ground) < 20, offboard
+    assert all(sp == ground + 1500 for _, sp in offboard), offboard
+    assert abs(offboard[-1][0] - offboard[-1][1]) < 50, offboard
+
+    # Tillbaka i HOVER: håller höjden där planeraren lämnade den.
+    hover_after = re.findall(r"läge OFFBOARD -> HOVER.*?HOVER rpy=\S+ \S+ \S+ mrad alt=(-?\d+)/(-?\d+) mm", log, re.S)
+    assert hover_after, log
+    alt, sp = (int(v) for v in hover_after[0])
+    assert abs(sp - (ground + 1500)) < 50 and abs(alt - sp) < 50, (alt, sp)
+    assert not SANITIZER_RE.search(log), log
+
+
+# Börvärden innan HOVER lyds inte: FC:n armar och stiger som vanligt.
+def test_offboard_ignored_before_hover(fc, sim, offboard_link):
+    for _ in range(350):
+        offboard_link.send(sim.t_us, (1.0, 0.0), 2.0, 0.5)
+        assert_valid_duty(sim.step())
+    log = fc.log()
+    assert "läge IDLE -> TAKEOFF" in log, log
+    assert "offboard: första börvärdet" in log
+    assert "-> OFFBOARD" not in log
+
+
+@pytest.mark.parametrize("bad", [(math.nan, 0.0, 1.0, 0.0), (0.0, math.inf, 1.0, 0.0), (0.0, 0.0, math.nan, 0.0),
+                                 (0.0, 0.0, 1.0, -math.inf)], ids=["vx-nan", "vy-inf", "alt-nan", "yaw-inf"])
+def test_invalid_offboard_packet_is_rejected(fc, sim, offboard_link, bad):
+    vx, vy, alt, yaw = bad
+    for _ in range(50):
+        offboard_link.send(sim.t_us, (vx, vy), alt, yaw)
+        assert_valid_duty(sim.step())
+    log = fc.log()
+    assert "ogiltigt offboard-paket kastat, 1 totalt" in log, log
+    assert "offboard: första börvärdet" not in log
+
+
+def test_wrong_size_offboard_packet_is_ignored(fc, sim, offboard_link):
+    offboard_link._sock.sendto(b"\x00" * 7, offboard_link._addr)
+    for _ in range(20):
+        assert_valid_duty(sim.step())
+    assert "fel paketstorlek 7, förväntade 24" in fc.log()
+
+
 # --- Höjdfiltret ----------------------------------------------------------------
 #
 # Filtret körs på accelerometer + barometer, regleringen flyger på det, och
@@ -405,3 +483,84 @@ def test_altitude_filter_during_mission(fc, baro_args, max_h_mm, max_vz_mm_s):
         assert max_err_h < max_h_mm, lines
         assert max_err_vz < max_vz_mm_s, lines
         assert rejected == 0, lines
+
+
+# --- Telemetri och inspelning (A/B) -----------------------------------------------
+#
+# FC:n skickar ett telemetripaket per reglersteg på port 5605, med samma
+# sim-tid som state-paketet. flight_record.py spelar in dem med facit.
+
+
+@pytest.fixture
+def telemetry():
+    rx = bridge.TelemetryReceiver()
+    yield rx
+    rx.close()
+
+
+def test_telemetry_one_packet_per_step(fc, sim, telemetry):
+    telemetry.drain()  # paket från uppkopplingen
+    sent, got = [], []
+    for _ in range(350):
+        assert_valid_duty(sim.step())
+        sent.append(sim.t_us)
+        got += telemetry.drain()
+    got += telemetry.drain()
+    assert [p.timestamp_us for p in got] == sent
+    modes = [p.mode for p in got]
+    assert modes[0] == "DISARMED"
+    assert "IDLE" in modes and modes[-1] == "TAKEOFF", sorted(set(modes))
+    # Den vanliga builden flyger på filtren, och motorerna armas i IDLE.
+    assert all(p.flags & (bridge.FLAG_ATTITUDE_GT | bridge.FLAG_ALTITUDE_GT) == 0 for p in got)
+    assert all(bool(p.flags & bridge.FLAG_ARMED) == (p.mode in ("IDLE", "TAKEOFF")) for p in got)
+    # Höjdfiltret är initierat efter 1 s barometer, och står på marken.
+    assert math.isnan(got[0].filter_altitude_m)
+    assert abs(got[-1].filter_altitude_m) < 0.02
+    assert got[-1].thrust_n > 0.0
+    assert got[-1].altitude_setpoint_m > 0.0
+
+
+# Hela uppdraget med OFFBOARD mot fake_sim.py, inspelat. Brusfri barometer:
+# skattningen och höjden ska stämma med facit.
+def test_recorded_mission_against_fake_sim(fc, tmp_path):
+    out = subprocess.run([sys.executable, str(SIM_DIR / "fake_sim.py"), "--duration", "40", "--stop-when-done",
+                          "--baro-sigma", "0", "--baro-drift", "0", "--record", str(tmp_path / "rec"), "--seed", "5",
+                          "--offboard-altitude", "1.5", "--offboard-end", "10"],
+                         capture_output=True, text=True, timeout=90)
+    assert out.returncode == 0, out.stderr
+    assert "uppdraget är slut" in out.stdout, out.stdout
+    s = json.loads((tmp_path / "rec" / "summary.json").read_text())
+    assert s["meta"]["label"] == "filter"
+    assert s["meta"]["seed"] == 5
+    assert s["meta"]["sim"] == "fake_sim"
+    assert s["complete"], s["modes"]
+    assert s["modes"] == ["DISARMED", "IDLE", "TAKEOFF", "HOVER", "OFFBOARD", "HOVER", "LAND", "DISARMED"]
+    ev = s["events"]
+    assert ev["arm_s"] < ev["takeoff_s"] < ev["hover_s"] <= ev["offboard_s"] < ev["land_s"] < ev["disarm_s"]
+    # Uppdraget slutar ca 1 s efter disarm, inte vid --duration.
+    assert s["steps"] / 100 < ev["disarm_s"] + 1.5
+    assert s["hover"]["alt_err"]["rms"] < 0.03, s["hover"]
+    assert s["estimation"]["alt_err"]["rms"] < 0.02, s["estimation"]
+    assert s["estimation"]["vz_err"]["rms"] < 0.03, s["estimation"]
+    assert s["offboard"]["duration_s"] > 3.0
+
+
+# ab_run.py från början till slut mot fake_sim.py: två varianter (samma
+# binär, olika barometerbrus) och samma seed. ab_run startar FC:n själv,
+# så testet använder inte fc-fixturen.
+def test_ab_run_against_fake_sim(tmp_path):
+    out = subprocess.run([sys.executable, str(SIM_DIR / "ab_run.py"), "--sim", "fake", "--seeds", "2",
+                          "--out", str(tmp_path / "ab"), "--max-sim-s", "40", "--timeout", "120",
+                          "--variant", f"brusfri={FC_EXE} --baro-sigma 0 --baro-drift 0",
+                          "--variant", f"brus={FC_EXE}", "--", "--offboard-altitude", "1.5", "--offboard-end", "10"],
+                         capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stdout + out.stderr
+    for label in ("brusfri", "brus"):
+        run_dir = tmp_path / "ab" / label / "seed_2"
+        s = json.loads((run_dir / "summary.json").read_text())
+        assert s["meta"]["label"] == label and s["complete"], s.get("modes")
+        log = (run_dir / "fc.log").read_text(errors="replace")
+        assert not SANITIZER_RE.search(log), log
+    report = (tmp_path / "ab" / "compare.md").read_text()
+    assert "## Parade differenser mot brusfri" in report
+    assert "| brus | 2 | 1/1 | 0 | fake_sim |" in report
