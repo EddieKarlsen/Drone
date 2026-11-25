@@ -414,11 +414,12 @@ def test_offboard_mission_against_fake_sim(fc):
     assert all(sp == ground + 1500 for _, sp in offboard), offboard
     assert abs(offboard[-1][0] - offboard[-1][1]) < 50, offboard
 
-    # Tillbaka i HOVER: håller höjden där planeraren lämnade den.
+    # Back in HOVER: holds the planner's last altitude setpoint exactly
+    # (not the estimated altitude at the switch), and the drone stays there.
     hover_after = re.findall(r"läge OFFBOARD -> HOVER.*?HOVER rpy=\S+ \S+ \S+ mrad alt=(-?\d+)/(-?\d+) mm", log, re.S)
     assert hover_after, log
     alt, sp = (int(v) for v in hover_after[0])
-    assert abs(sp - (ground + 1500)) < 50 and abs(alt - sp) < 50, (alt, sp)
+    assert sp == ground + 1500 and abs(alt - sp) < 50, (alt, sp)
     assert not SANITIZER_RE.search(log), log
 
 

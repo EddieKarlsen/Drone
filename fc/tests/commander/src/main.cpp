@@ -528,7 +528,9 @@ ZTEST(commander, test_no_offboard_output_outside_offboard)
     zassert_within(o.altitude_setpoint_m, 1.0f, kTol);
 }
 
-// Tappade börvärden: tillbaka till HOVER på uppmätt höjd, motorerna på.
+// Lost setpoints: back to HOVER with the motors on, holding the planner's
+// last altitude setpoint rather than the estimated altitude, which can be
+// off by decimetres with barometer noise and would make the drone jump.
 ZTEST(commander, test_offboard_lost_returns_to_hover)
 {
     Rig r;
@@ -536,7 +538,7 @@ ZTEST(commander, test_offboard_lost_returns_to_hover)
     r.offboard_on();
     r.step();
     zassert_true(r.c.request(Command::kOffboard));
-    r.alt = 1.3f;  // på väg mot 1,5 m
+    r.alt = 1.3f;  // on the way to 1.5 m
     r.step();
     r.sp.valid = false;
     const commander::Output o = r.step();
@@ -544,9 +546,32 @@ ZTEST(commander, test_offboard_lost_returns_to_hover)
     zassert_true(o.motors_armed);
     zassert_true(o.control_active);
     zassert_false(o.offboard);
-    zassert_within(o.altitude_setpoint_m, 1.3f, kTol);
+    zassert_within(o.altitude_setpoint_m, 1.5f, kTol);
     zassert_within(o.velocity_setpoint_m_s[0], 0.0f, kTol);
     zassert_equal(r.c.fault(), Fault::kNone);
+}
+
+// The held altitude is the planner's latest setpoint, and it stays put in
+// HOVER while the estimate moves.
+ZTEST(commander, test_offboard_lost_holds_latest_altitude_setpoint)
+{
+    Rig r;
+    r.fly_to_hover();
+    r.offboard_on();
+    r.step();
+    zassert_true(r.c.request(Command::kOffboard));
+    r.sp.altitude_m = 2.0f;  // the planner changes its mind
+    r.alt = 1.8f;
+    r.step();
+    r.sp.valid = false;
+    r.alt = 2.4f;  // estimate jumps with barometer noise
+    commander::Output o = r.step();
+    zassert_equal(o.mode, Mode::kHover);
+    zassert_within(o.altitude_setpoint_m, 2.0f, kTol);
+    r.alt = 1.9f;
+    o = r.run(1000000);
+    zassert_equal(o.mode, Mode::kHover);
+    zassert_within(o.altitude_setpoint_m, 2.0f, kTol);
 }
 
 ZTEST(commander, test_land_from_offboard)

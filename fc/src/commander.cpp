@@ -150,8 +150,10 @@ Output Commander::update(const Sample &s, const OffboardSetpoint &offboard)
         if (offboard_.valid) {
             setpoint_m_ = ground_altitude_m_ + offboard_.altitude_m;
         } else {
-            // Planeraren har tystnat: stå still där drönaren är.
-            setpoint_m_ = s.altitude_m;
+            // The planner went silent: hover at its last altitude setpoint,
+            // which setpoint_m_ already holds. Not the estimated altitude,
+            // which can be decimetres off with barometer noise and would
+            // make the drone jump at the switch.
             enter(Mode::kHover);
         }
         break;
