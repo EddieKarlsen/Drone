@@ -33,8 +33,7 @@ const struct device *const baro = DEVICE_DT_GET(DT_ALIAS(baro0));
 
 // Motor 0..3 i samma ordning som sim:ens thruster_names, se overlay.
 #define MOTOR_PWM_SPEC(node_id, prop, idx) PWM_DT_SPEC_GET_BY_IDX(node_id, idx),
-const struct pwm_dt_spec motors[] = {
-    DT_FOREACH_PROP_ELEM(DT_PATH(zephyr_user), pwms, MOTOR_PWM_SPEC)};
+const struct pwm_dt_spec motors[] = {DT_FOREACH_PROP_ELEM(DT_PATH(zephyr_user), pwms, MOTOR_PWM_SPEC)};
 static_assert(ARRAY_SIZE(motors) == kNumMotors, "devicetree ska ha 4 motorer");
 
 struct ImuSample {
@@ -73,8 +72,7 @@ struct ControlOutput {
     int64_t timestamp_us;
 };
 
-const mixer::Mixer<kNumMotors> motor_mixer(airframe::kRotors, airframe::kThrustMinN,
-                                           airframe::kThrustMaxN);
+const mixer::Mixer<kNumMotors> motor_mixer(airframe::kRotors, airframe::kThrustMinN, airframe::kThrustMaxN);
 
 K_MSGQ_DEFINE(sensor_msgq, sizeof(SensorFrame), 4, alignof(SensorFrame));
 K_MSGQ_DEFINE(state_msgq, sizeof(EstimatorOutput), 4, alignof(EstimatorOutput));
@@ -133,13 +131,12 @@ void sensor_thread_fn(void *, void *, void *)
 
         SensorFrame frame{};
         struct sensor_value t;
-        const bool ok =
-            get_floats(SENSOR_CHAN_ACCEL_XYZ, frame.imu.accel, 3) &&
-            get_floats(SENSOR_CHAN_GYRO_XYZ, frame.imu.gyro, 3) &&
-            get_floats(SENSOR_CHAN_GAME_ROTATION_VECTOR, frame.truth.quat, 4) &&
-            get_floats(static_cast<sensor_channel>(SENSOR_CHAN_SIM_POS_XYZ), frame.truth.pos_m, 3) &&
-            get_floats(static_cast<sensor_channel>(SENSOR_CHAN_SIM_VEL_XYZ), frame.truth.vel_m_s, 3) &&
-            sensor_channel_get(imu, static_cast<sensor_channel>(SENSOR_CHAN_SIM_TIME), &t) == 0;
+        const bool ok = get_floats(SENSOR_CHAN_ACCEL_XYZ, frame.imu.accel, 3) &&
+                        get_floats(SENSOR_CHAN_GYRO_XYZ, frame.imu.gyro, 3) &&
+                        get_floats(SENSOR_CHAN_GAME_ROTATION_VECTOR, frame.truth.quat, 4) &&
+                        get_floats(static_cast<sensor_channel>(SENSOR_CHAN_SIM_POS_XYZ), frame.truth.pos_m, 3) &&
+                        get_floats(static_cast<sensor_channel>(SENSOR_CHAN_SIM_VEL_XYZ), frame.truth.vel_m_s, 3) &&
+                        sensor_channel_get(imu, static_cast<sensor_channel>(SENSOR_CHAN_SIM_TIME), &t) == 0;
         if (!ok) {
             LOG_WRN_ONCE("kunde inte läsa IMU-kanalerna, samplet hoppas över");
             continue;
@@ -156,8 +153,7 @@ estimator::AltitudeFilter altitude_filter{estimator::AltitudeConfig{}};
 // deriverad ur samma hastighet som regleringen flyger på.
 estimator::HorizontalAccel accel_xy{estimator::HorizontalAccelConfig{}};
 // Loggprefix: syns det "(skugga)" flyger regleringen på facit.
-constexpr const char *kAltitudeMode =
-    IS_ENABLED(CONFIG_DRONE_ALTITUDE_GROUND_TRUTH) ? " (skugga)" : "";
+constexpr const char *kAltitudeMode = IS_ENABLED(CONFIG_DRONE_ALTITUDE_GROUND_TRUTH) ? " (skugga)" : "";
 
 // Ett nytt barometersampel, om det finns. Barometern går långsammare än
 // IMU:n och sample_fetch ger -ENODATA när inget nytt har kommit.
@@ -201,8 +197,7 @@ void estimator_thread_fn(void *, void *, void *)
     }
     while (true) {
         if (k_msgq_get(&sensor_msgq, &frame, K_FOREVER) == 0) {
-            const float dt_s =
-                attitude_filter.initialized() ? float(frame.imu.timestamp_us - last_us) * 1e-6f : 0.0f;
+            const float dt_s = attitude_filter.initialized() ? float(frame.imu.timestamp_us - last_us) * 1e-6f : 0.0f;
             last_us = frame.imu.timestamp_us;
             accel_xy.update(frame.truth.vel_m_s, dt_s);
             const bool comp = IS_ENABLED(CONFIG_DRONE_ATTITUDE_ACCEL_COMP) && accel_xy.valid();
@@ -235,31 +230,27 @@ void estimator_thread_fn(void *, void *, void *)
             // Skattningsfelet mot facit (bara i sim), största per sekund.
             float est_rpy[3];
             attitude_filter.euler(est_rpy);
-            max_err_rad = fmaxf(max_err_rad, fmaxf(fabsf(est_rpy[0] - truth_rpy[0]),
-                                                   fabsf(est_rpy[1] - truth_rpy[1])));
+            max_err_rad = fmaxf(max_err_rad, fmaxf(fabsf(est_rpy[0] - truth_rpy[0]), fabsf(est_rpy[1] - truth_rpy[1])));
             if (altitude_filter.initialized()) {
-                max_alt_err_m = fmaxf(max_alt_err_m,
-                                      fabsf(altitude_filter.altitude() - frame.truth.pos_m[2]));
-                max_vz_err_m_s = fmaxf(max_vz_err_m_s,
-                                       fabsf(altitude_filter.climb_rate() - frame.truth.vel_m_s[2]));
+                max_alt_err_m = fmaxf(max_alt_err_m, fabsf(altitude_filter.altitude() - frame.truth.pos_m[2]));
+                max_vz_err_m_s = fmaxf(max_vz_err_m_s, fabsf(altitude_filter.climb_rate() - frame.truth.vel_m_s[2]));
             }
             if (frame.imu.timestamp_us - last_log_us >= kLogPeriodUs) {
                 last_log_us = frame.imu.timestamp_us;
                 const float *b = attitude_filter.gyro_bias();
-                LOG_INF("attitydfilter: max fel roll/pitch %d mrad, yaw-fel %d mrad, "
-                        "gyrobias [%d %d %d] mrad/s",
-                        log_int(max_err_rad * 1000),
-                        log_int(control::wrap_pi(est_rpy[2] - truth_rpy[2]) * 1000),
-                        log_int(b[0] * 1000), log_int(b[1] * 1000), log_int(b[2] * 1000));
+                LOG_INF(
+                    "attitydfilter: max fel roll/pitch %d mrad, yaw-fel %d mrad, "
+                    "gyrobias [%d %d %d] mrad/s",
+                    log_int(max_err_rad * 1000), log_int(control::wrap_pi(est_rpy[2] - truth_rpy[2]) * 1000),
+                    log_int(b[0] * 1000), log_int(b[1] * 1000), log_int(b[2] * 1000));
                 max_err_rad = 0.0f;
                 if (altitude_filter.initialized()) {
-                    LOG_INF("höjdfilter%s: h=%d mm (facit %d), max fel h %d mm, "
-                            "vz %d mm/s, accelbias %d mm/s², kastade %u", kAltitudeMode,
-                            log_int(altitude_filter.altitude() * 1000),
-                            log_int(frame.truth.pos_m[2] * 1000), log_int(max_alt_err_m * 1000),
-                            log_int(max_vz_err_m_s * 1000),
-                            log_int(altitude_filter.accel_bias() * 1000),
-                            altitude_filter.rejected());
+                    LOG_INF(
+                        "höjdfilter%s: h=%d mm (facit %d), max fel h %d mm, "
+                        "vz %d mm/s, accelbias %d mm/s², kastade %u",
+                        kAltitudeMode, log_int(altitude_filter.altitude() * 1000), log_int(frame.truth.pos_m[2] * 1000),
+                        log_int(max_alt_err_m * 1000), log_int(max_vz_err_m_s * 1000),
+                        log_int(altitude_filter.accel_bias() * 1000), altitude_filter.rejected());
                 } else {
                     LOG_INF("höjdfilter%s: väntar på barometer", kAltitudeMode);
                 }
@@ -342,8 +333,8 @@ mixer::Wrench mixer_test_wrench(const StateEstimate &state)
         vz_before = state.climb_rate_m_s;
         float f[kNumMotors];
         motor_mixer.mix(ph.pulse, f);
-        LOG_INF("motortest %s: thrust per motor [%d %d %d %d] mN", ph.name, int(f[0] * 1000),
-                int(f[1] * 1000), int(f[2] * 1000), int(f[3] * 1000));
+        LOG_INF("motortest %s: thrust per motor [%d %d %d %d] mN", ph.name, int(f[0] * 1000), int(f[1] * 1000),
+                int(f[2] * 1000), int(f[3] * 1000));
     }
     if (t_in < kPulseUs) {
         return ph.pulse;
@@ -351,10 +342,8 @@ mixer::Wrench mixer_test_wrench(const StateEstimate &state)
     if (logged < idx * 2 + 1) {
         logged = idx * 2 + 1;
         LOG_INF("motortest %s: Δgyro=[%d %d %d] mrad/s Δvz=%d mm/s", ph.name,
-                int((state.rate_rad_s[0] - rate_before[0]) * 1000),
-                int((state.rate_rad_s[1] - rate_before[1]) * 1000),
-                int((state.rate_rad_s[2] - rate_before[2]) * 1000),
-                int((state.climb_rate_m_s - vz_before) * 1000));
+                int((state.rate_rad_s[0] - rate_before[0]) * 1000), int((state.rate_rad_s[1] - rate_before[1]) * 1000),
+                int((state.rate_rad_s[2] - rate_before[2]) * 1000), int((state.climb_rate_m_s - vz_before) * 1000));
     }
     return {};
 }
@@ -408,13 +397,12 @@ ControlOutput run_commander(const StateEstimate &state)
     const float thrust_n = control_was_active ? flight_controller.thrust_n() : 0.0f;
     poll_offboard(state.timestamp_us);
     const commander::OffboardSetpoint sp = offboard_receiver.setpoint(state.timestamp_us);
-    commander::Output o = flight_commander.update({state.timestamp_us, state.attitude_rad[0],
-                                                   state.attitude_rad[1], state.altitude_m,
-                                                   state.climb_rate_m_s, thrust_n},
+    commander::Output o = flight_commander.update({state.timestamp_us, state.attitude_rad[0], state.attitude_rad[1],
+                                                   state.altitude_m, state.climb_rate_m_s, thrust_n},
                                                   sp);
     commander::Command cmd;
-    if (IS_ENABLED(CONFIG_DRONE_AUTO_MISSION) &&
-        mission.step(state.timestamp_us, o.mode, cmd, sp.valid) && flight_commander.request(cmd)) {
+    if (IS_ENABLED(CONFIG_DRONE_AUTO_MISSION) && mission.step(state.timestamp_us, o.mode, cmd, sp.valid) &&
+        flight_commander.request(cmd)) {
         o = flight_commander.output();
     }
     log_mode_change(before, o.mode);
@@ -434,7 +422,8 @@ ControlOutput run_commander(const StateEstimate &state)
         last_control_us = state.timestamp_us;
         const control::Setpoint csp = {o.altitude_setpoint_m,
                                        {o.velocity_setpoint_m_s[0], o.velocity_setpoint_m_s[1]},
-                                       o.offboard, o.yaw_setpoint_rad};
+                                       o.offboard,
+                                       o.yaw_setpoint_rad};
         out.wrench = flight_controller.update(state, csp, dt_s);
     }
     control_was_active = o.control_active;
@@ -494,14 +483,15 @@ void control_thread_fn(void *, void *, void *)
         if (state.timestamp_us - last_log_us >= kLogPeriodUs) {
             last_log_us = state.timestamp_us;
             const commander::Output o = flight_commander.output();
-            LOG_INF("t=%lld ms %s rpy=[%d %d %d] mrad alt=%d/%d mm vz=%d mm/s vxy=[%d %d] mm/s "
-                    "thrust=%d mN",
-                    state.timestamp_us / 1000, commander::mode_name(o.mode),
-                    log_int(state.attitude_rad[0] * 1000), log_int(state.attitude_rad[1] * 1000),
-                    log_int(state.attitude_rad[2] * 1000), log_int(state.altitude_m * 1000),
-                    log_int(o.altitude_setpoint_m * 1000), log_int(state.climb_rate_m_s * 1000),
-                    log_int(state.velocity_xy_m_s[0] * 1000), log_int(state.velocity_xy_m_s[1] * 1000),
-                    o.control_active ? log_int(flight_controller.thrust_n() * 1000) : 0);
+            LOG_INF(
+                "t=%lld ms %s rpy=[%d %d %d] mrad alt=%d/%d mm vz=%d mm/s vxy=[%d %d] mm/s "
+                "thrust=%d mN",
+                state.timestamp_us / 1000, commander::mode_name(o.mode), log_int(state.attitude_rad[0] * 1000),
+                log_int(state.attitude_rad[1] * 1000), log_int(state.attitude_rad[2] * 1000),
+                log_int(state.altitude_m * 1000), log_int(o.altitude_setpoint_m * 1000),
+                log_int(state.climb_rate_m_s * 1000), log_int(state.velocity_xy_m_s[0] * 1000),
+                log_int(state.velocity_xy_m_s[1] * 1000),
+                o.control_active ? log_int(flight_controller.thrust_n() * 1000) : 0);
             if (o.offboard) {
                 LOG_INF("offboard: vsp=[%d %d] mm/s yaw_sp=%d mrad", log_int(o.velocity_setpoint_m_s[0] * 1000),
                         log_int(o.velocity_setpoint_m_s[1] * 1000), log_int(o.yaw_setpoint_rad * 1000));

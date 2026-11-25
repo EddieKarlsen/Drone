@@ -54,8 +54,8 @@ static int sim_pwm_send(const struct device *dev)
 
 	size_t len = cfg->channels * sizeof(float);
 
-	if (zsock_sendto(data->sock, data->duty, len, 0, (struct sockaddr *)&addr,
-			 sizeof(addr)) != (ssize_t)len) {
+	if (zsock_sendto(data->sock, data->duty, len, 0, (struct sockaddr *)&addr, sizeof(addr)) !=
+	    (ssize_t)len) {
 		return -errno;
 	}
 

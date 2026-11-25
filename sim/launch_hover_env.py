@@ -40,7 +40,9 @@ import flight_record
 from bridge import DEFAULT_CMD_PORT, DEFAULT_STATE_PORT, Barometer, Lockstep, OffboardLink, OffboardScript, SimBridge
 
 parser = argparse.ArgumentParser(description="Drone hover-loop (fas 1)")
-parser.add_argument("--cmd-port", type=int, default=DEFAULT_CMD_PORT, help="UDP-port sim lyssnar på för motor-duty från FC:n")
+parser.add_argument(
+    "--cmd-port", type=int, default=DEFAULT_CMD_PORT, help="UDP-port sim lyssnar på för motor-duty från FC:n"
+)
 parser.add_argument("--state-port", type=int, default=DEFAULT_STATE_PORT, help="UDP-port FC:n lyssnar på för state")
 parser.add_argument(
     "--max-steps", type=int, default=0, help="Avsluta efter N fysik-steg (0 = kör tills fönstret stängs)"
@@ -83,7 +85,9 @@ from isaaclab_contrib.assets import Multirotor  # noqa: E402
 
 device = "cuda:0" if torch.cuda.is_available() else "cpu"
 
-sim_cfg = sim_utils.SimulationCfg(dt=1 / 100, device=device, gravity=(0.0, 0.0, 0.0) if args.zero_g else (0.0, 0.0, -9.81))
+sim_cfg = sim_utils.SimulationCfg(
+    dt=1 / 100, device=device, gravity=(0.0, 0.0, 0.0) if args.zero_g else (0.0, 0.0, -9.81)
+)
 sim = sim_utils.SimulationContext(sim_cfg)
 sim.set_camera_view(eye=(2.5, 2.5, 2.0), target=(0.0, 0.0, 0.3))
 
@@ -94,8 +98,13 @@ light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
 light_cfg.func("/World/Light", light_cfg)
 
 # Färger per hindertyp, samma som course_preview.py.
-COURSE_COLORS = {"gate": (0.91, 0.35, 0.05), "wall": (0.29, 0.31, 0.34), "pillar": (0.10, 0.44, 0.76),
-                 "filler": (0.68, 0.71, 0.74), "pad": (0.18, 0.62, 0.27)}
+COURSE_COLORS = {
+    "gate": (0.91, 0.35, 0.05),
+    "wall": (0.29, 0.31, 0.34),
+    "pillar": (0.10, 0.44, 0.76),
+    "filler": (0.68, 0.71, 0.74),
+    "pad": (0.18, 0.62, 0.27),
+}
 
 
 def spawn_course(crs: course_mod.Course):
@@ -111,12 +120,16 @@ def spawn_course(crs: course_mod.Course):
             cfg = sim_utils.CuboidCfg(size=o.size, visual_material=material, collision_props=collision)
             orientation = (math.cos(o.yaw / 2), 0.0, 0.0, math.sin(o.yaw / 2))  # (w, x, y, z) kring z
         else:
-            cfg = sim_utils.CylinderCfg(radius=o.radius, height=o.height, axis="Z", visual_material=material,
-                                        collision_props=collision)
+            cfg = sim_utils.CylinderCfg(
+                radius=o.radius, height=o.height, axis="Z", visual_material=material, collision_props=collision
+            )
             orientation = None
         cfg.func(f"/World/Course/{o.tag}_{n}", cfg, translation=o.center, orientation=orientation)
-    print(f"[bana] seed {crs.seed}, svårighet {crs.difficulty:g}: {len(crs.gates)} öppningar, "
-          f"{len(crs.obstacles)} hinder, {crs.reference_path[-1].s:.0f} m", flush=True)
+    print(
+        f"[bana] seed {crs.seed}, svårighet {crs.difficulty:g}: {len(crs.gates)} öppningar, "
+        f"{len(crs.obstacles)} hinder, {crs.reference_path[-1].s:.0f} m",
+        flush=True,
+    )
 
 
 course = None
@@ -149,8 +162,12 @@ barometer = Barometer(noise_sigma_m=args.baro_sigma, drift_sigma_m=args.baro_dri
 offboard_script = None
 offboard_link = None
 if args.offboard_altitude is not None:
-    offboard_script = OffboardScript((args.offboard_vx, args.offboard_vy), args.offboard_altitude,
-                                     math.radians(args.offboard_yaw_deg), args.offboard_duration)
+    offboard_script = OffboardScript(
+        (args.offboard_vx, args.offboard_vy),
+        args.offboard_altitude,
+        math.radians(args.offboard_yaw_deg),
+        args.offboard_duration,
+    )
     offboard_link = OffboardLink()
 session = flight_record.Session(args, "isaac", offboard_script)
 # Motor-index i FC:ns duty-paket = index i den här listan.
@@ -226,8 +243,9 @@ try:
         )
         # Vänta på FC:ns svar innan nästa fysiksteg (bara om FC:n är ansluten).
         lockstep.wait()
-        if session.step(sim_time_us, to_list(data.root_pos_w), to_list(vel_w),
-                        (*to_list(quat_w[:, 1:]), quat_w[0, 0].item())):
+        if session.step(
+            sim_time_us, to_list(data.root_pos_w), to_list(vel_w), (*to_list(quat_w[:, 1:]), quat_w[0, 0].item())
+        ):
             print("[sim] uppdraget är slut", flush=True)
             break
 

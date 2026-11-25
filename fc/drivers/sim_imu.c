@@ -130,7 +130,8 @@ static void sim_imu_thread(void *p1, void *p2, void *p3)
 				LOG_WRN("recv misslyckades (%d)", -errno);
 				k_sleep(K_MSEC(10));
 			} else {
-				LOG_WRN("fel paketstorlek %d, förväntade %u", (int)len, sizeof(pkt));
+				LOG_WRN("fel paketstorlek %d, förväntade %u", (int)len,
+					sizeof(pkt));
 			}
 			continue;
 		}

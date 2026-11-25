@@ -52,9 +52,9 @@ struct telemetry_packet {
 
 #define TELEMETRY_PACKET_SIZE 56
 
-#define TELEMETRY_FLAG_ARMED        0x01 /* motorerna armerade */
-#define TELEMETRY_FLAG_ATTITUDE_GT  0x02 /* regleringen flyger på facit för attityden */
-#define TELEMETRY_FLAG_ALTITUDE_GT  0x04 /* och för höjd och vz */
+#define TELEMETRY_FLAG_ARMED       0x01 /* motorerna armerade */
+#define TELEMETRY_FLAG_ATTITUDE_GT 0x02 /* regleringen flyger på facit för attityden */
+#define TELEMETRY_FLAG_ALTITUDE_GT 0x04 /* och för höjd och vz */
 
 /* Best-effort: tappade paket är ok. Anropas bara från control-tråden. */
 void telemetry_send(const struct telemetry_packet *pkt);

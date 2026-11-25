@@ -23,11 +23,15 @@ import time
 from bridge import DEFAULT_OFFBOARD_PORT, OffboardLink
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument("--altitude", type=float, default=1.0, help="höjd över marken vid arm, m (FC:n begränsar till 0,3–5)")
+parser.add_argument(
+    "--altitude", type=float, default=1.0, help="höjd över marken vid arm, m (FC:n begränsar till 0,3–5)"
+)
 parser.add_argument("--vx", type=float, default=0.0, help="hastighet i x (världsram), m/s")
 parser.add_argument("--vy", type=float, default=0.0, help="hastighet i y (världsram), m/s")
 parser.add_argument("--yaw-deg", type=float, default=0.0, help="kurs i grader från x-axeln")
-parser.add_argument("--duration", type=float, default=math.inf, help="sekunder (väggklocka) att skicka, standard tills Ctrl-C")
+parser.add_argument(
+    "--duration", type=float, default=math.inf, help="sekunder (väggklocka) att skicka, standard tills Ctrl-C"
+)
 parser.add_argument("--rate", type=float, default=50.0, help="paket per sekund")
 parser.add_argument("--port", type=int, default=DEFAULT_OFFBOARD_PORT)
 args = parser.parse_args()

@@ -6,8 +6,8 @@ namespace offboard {
 
 bool Receiver::receive(const Packet &p, int64_t now_us)
 {
-    if (!isfinite(p.velocity_xy_m_s[0]) || !isfinite(p.velocity_xy_m_s[1]) ||
-        !isfinite(p.altitude_m) || !isfinite(p.yaw_rad)) {
+    if (!isfinite(p.velocity_xy_m_s[0]) || !isfinite(p.velocity_xy_m_s[1]) || !isfinite(p.altitude_m) ||
+        !isfinite(p.yaw_rad)) {
         rejected_++;
         return false;
     }

@@ -29,8 +29,9 @@ C_TYPES = {"uint64_t": "Q", "uint8_t": "B", "float": "f"}
 def c_struct_fields(source: str, name: str) -> list[tuple[str, str, int]]:
     """(typ, namn, antal) per fält i en enkel C-struct (skalärer och fasta arrayer)."""
     body = re.search(rf"struct {name} \{{(.*?)\}};", source, re.S).group(1)
-    return [(ctype, field, int(count or 1))
-            for ctype, field, count in re.findall(r"(\w+)\s+(\w+)(?:\[(\d+)\])?;", body)]
+    return [
+        (ctype, field, int(count or 1)) for ctype, field, count in re.findall(r"(\w+)\s+(\w+)(?:\[(\d+)\])?;", body)
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -126,8 +127,11 @@ def test_telemetry_format_matches_telemetry_link(telemetry_header):
 
 def test_telemetry_flags_match_telemetry_link(telemetry_header):
     flags = {k: int(v, 16) for k, v in re.findall(r"#define TELEMETRY_FLAG_(\w+)\s+(0x[0-9a-fA-F]+)", telemetry_header)}
-    assert flags == {"ARMED": bridge.FLAG_ARMED, "ATTITUDE_GT": bridge.FLAG_ATTITUDE_GT,
-                     "ALTITUDE_GT": bridge.FLAG_ALTITUDE_GT}
+    assert flags == {
+        "ARMED": bridge.FLAG_ARMED,
+        "ATTITUDE_GT": bridge.FLAG_ATTITUDE_GT,
+        "ALTITUDE_GT": bridge.FLAG_ALTITUDE_GT,
+    }
 
 
 def test_mode_names_match_commander():
@@ -149,8 +153,27 @@ def test_telemetry_receiver_decodes_packets():
     try:
         addr = rx._sock.getsockname()
         for t in (10_000, 20_000):
-            tx.sendto(struct.pack(bridge.TELEMETRY_FMT, t, 4, bridge.FLAG_ARMED | bridge.FLAG_ALTITUDE_GT, 0,
-                                  0.1, -0.2, 0.3, 1.5, -0.25, 1.6, 0.5, 0.0, 1.57, 12.2, 0.4), addr)
+            tx.sendto(
+                struct.pack(
+                    bridge.TELEMETRY_FMT,
+                    t,
+                    4,
+                    bridge.FLAG_ARMED | bridge.FLAG_ALTITUDE_GT,
+                    0,
+                    0.1,
+                    -0.2,
+                    0.3,
+                    1.5,
+                    -0.25,
+                    1.6,
+                    0.5,
+                    0.0,
+                    1.57,
+                    12.2,
+                    0.4,
+                ),
+                addr,
+            )
         tx.sendto(b"\x00" * 7, addr)  # fel storlek: kastas
         time.sleep(0.05)
         got = rx.drain()
@@ -271,8 +294,14 @@ def send_duty(fc_socket, sim_bridge, duty):
 
 
 def test_send_state_roundtrip(fc_socket, sim_bridge):
-    fields = dict(timestamp_us=123456789, quat_xyzw=(0.1, 0.2, 0.3, 0.9), gyro_b=(1.0, -2.0, 3.0),
-                  accel_b=(0.0, 0.5, 9.81), pos_w=(1.5, -2.5, 0.75), vel_w=(0.0, 0.1, -0.2))
+    fields = dict(
+        timestamp_us=123456789,
+        quat_xyzw=(0.1, 0.2, 0.3, 0.9),
+        gyro_b=(1.0, -2.0, 3.0),
+        accel_b=(0.0, 0.5, 9.81),
+        pos_w=(1.5, -2.5, 0.75),
+        vel_w=(0.0, 0.1, -0.2),
+    )
     sim_bridge.send_state(**fields)
     data, _ = fc_socket.recvfrom(1024)
     assert len(data) == 72

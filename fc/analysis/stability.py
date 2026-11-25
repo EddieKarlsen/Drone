@@ -48,14 +48,14 @@ G = 9.81
 
 @dataclass(frozen=True)
 class Gains:
-    rate: tuple            # ((kp, ki, kd), ...) per axel roll, pitch, yaw
+    rate: tuple  # ((kp, ki, kd), ...) per axel roll, pitch, yaw
     d_cutoff_hz: float
-    attitude_kp: tuple     # roll, pitch, yaw
-    velocity: tuple        # (kp, ki)
-    velocity_b: float      # börvärdesvikt på P-delen (pid::Config::setpoint_weight)
+    attitude_kp: tuple  # roll, pitch, yaw
+    velocity: tuple  # (kp, ki)
+    velocity_b: float  # börvärdesvikt på P-delen (pid::Config::setpoint_weight)
     altitude_kp: float
-    climb: tuple           # (kp, ki)
-    inertia: tuple         # kg·m², roll, pitch, yaw
+    climb: tuple  # (kp, ki)
+    inertia: tuple  # kg·m², roll, pitch, yaw
 
 
 def _f(text: str) -> float:
@@ -64,10 +64,14 @@ def _f(text: str) -> float:
 
 def read_gains(fc_dir: pathlib.Path = FC_DIR) -> Gains:
     src = (fc_dir / "src" / "flight_control.cpp").read_text()
-    cfg = src[src.index("Config default_config()"):]
-    cfg = cfg[:cfg.index("\n}\n")]
-    rate = {int(a): (_f(kp), _f(ki), _f(kd)) for a, kp, ki, kd in
-            re.findall(r"c\.rate\[(\d)\] = rate_pid\(([\d.]+f?), ([\d.]+f?), ([\d.]+f?), [\d.]+f?\);", cfg)}
+    cfg = src[src.index("Config default_config()") :]
+    cfg = cfg[: cfg.index("\n}\n")]
+    rate = {
+        int(a): (_f(kp), _f(ki), _f(kd))
+        for a, kp, ki, kd in re.findall(
+            r"c\.rate\[(\d)\] = rate_pid\(([\d.]+f?), ([\d.]+f?), ([\d.]+f?), [\d.]+f?\);", cfg
+        )
+    }
     att = {int(a): _f(v) for a, v in re.findall(r"c\.attitude_kp\[(\d)\] = ([\d.]+f?);", cfg)}
 
     def field(name):
@@ -91,9 +95,9 @@ def read_gains(fc_dir: pathlib.Path = FC_DIR) -> Gains:
 
 @dataclass(frozen=True)
 class Plant:
-    tau_m: float = 0.065        # motorfördröjning, s
-    delay_s: float = 0.02       # tidsfördröjning, s
-    mass_ratio: float = 1.0     # verklig massa / modellens
+    tau_m: float = 0.065  # motorfördröjning, s
+    delay_s: float = 0.02  # tidsfördröjning, s
+    mass_ratio: float = 1.0  # verklig massa / modellens
     inertia_ratio: float = 1.0  # verklig tröghet / modellens
 
 
@@ -145,8 +149,8 @@ class Margins:
     gm_db: float
     ms: float
     delay_margin_ms: float
-    stable: bool = True        # från de slutna polerna (closed_loop_poles)
-    max_real: float = 0.0      # största realdel bland polerna, 1/s
+    stable: bool = True  # från de slutna polerna (closed_loop_poles)
+    max_real: float = 0.0  # största realdel bland polerna, 1/s
 
 
 def margins(L, w) -> Margins:
@@ -172,7 +176,7 @@ def _pade3(td: float):
     """e^(−s·Td) som Padé (3, 3): (täljare, nämnare) som np.poly1d."""
     import numpy as np
 
-    c = [td ** 3 / 120, td ** 2 / 10, td / 2, 1.0]
+    c = [td**3 / 120, td**2 / 10, td / 2, 1.0]
     return np.poly1d([-c[0], c[1], -c[2], c[3]]), np.poly1d(c)
 
 
@@ -198,7 +202,7 @@ def closed_loop_poles(g: Gains, p: Plant) -> dict:
         cn, cd = kp * s * (s + wf) + ki * (s + wf) + kd * wf * s * s, s * (s + wf)
         rn, rd = cn * dn, cd * motor_d * dd * g.inertia[a] * p.inertia_ratio * s + cn * dn  # T_rate
         out[f"rate {names[a]}"] = rd.roots
-        an, ad = g.attitude_kp[a] * rn, s * rd + g.attitude_kp[a] * rn                   # T_att
+        an, ad = g.attitude_kp[a] * rn, s * rd + g.attitude_kp[a] * rn  # T_att
         out[f"attityd {names[a]}"] = ad.roots
         att.append((an, ad))
     kpv, kiv = g.velocity
@@ -237,7 +241,7 @@ def velocity_step(g: Gains, p: Plant = NOMINAL, step_m_s: float = 0.5, t_end: fl
 
     if not analyse(g, p)["hastighet x/y"].stable:
         return None
-    n, dt = 2 ** 16, 0.005
+    n, dt = 2**16, 0.005
     w = 2 * np.pi * np.fft.rfftfreq(n, dt)
     w[0] = 1e-9
     L = loops(g, p, w)["hastighet x/y"]
@@ -259,8 +263,10 @@ def print_table(title: str, result: dict[str, Margins]):
     for name, m in result.items():
         gm = "∞" if m.gm_db == float("inf") else f"{m.gm_db:.1f} dB"
         flag = "" if m.stable else "  INSTABIL"
-        print(f"{name:15s} {m.wc:9.2f} {m.pm:6.1f}° {gm:>9s} {m.ms:5.2f} {m.delay_margin_ms:8.0f} ms "
-              f"{m.max_real:10.2f}{flag}")
+        print(
+            f"{name:15s} {m.wc:9.2f} {m.pm:6.1f}° {gm:>9s} {m.ms:5.2f} {m.delay_margin_ms:8.0f} ms "
+            f"{m.max_real:10.2f}{flag}"
+        )
 
 
 SENSITIVITY = [
@@ -284,21 +290,31 @@ def print_sensitivity(g: Gains):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--kp-att", type=float, nargs="+", metavar="KP",
-                        help="attityd-kp för roll/pitch (och yaw om två värden) i stället för kodens")
+    parser.add_argument(
+        "--kp-att",
+        type=float,
+        nargs="+",
+        metavar="KP",
+        help="attityd-kp för roll/pitch (och yaw om två värden) i stället för kodens",
+    )
     parser.add_argument("--step", action="store_true", help="hastighetsloopens stegsvar (0 -> 0,5 m/s)")
-    parser.add_argument("--b", type=float, nargs="+", metavar="B",
-                        help="börvärdesvikter att prova i stegsvaret (hastighetsloopen)")
+    parser.add_argument(
+        "--b", type=float, nargs="+", metavar="B", help="börvärdesvikter att prova i stegsvaret (hastighetsloopen)"
+    )
     args = parser.parse_args(argv)
 
     g = read_gains()
     if args.kp_att:
         kp, kp_yaw = args.kp_att[0], (args.kp_att[1] if len(args.kp_att) > 1 else g.attitude_kp[2])
         g = replace(g, attitude_kp=(kp, kp, kp_yaw))
-    print(f"Gains: rate {g.rate}, attityd kp {g.attitude_kp}, hastighet PI {g.velocity} b {g.velocity_b}, "
-          f"höjd kp {g.altitude_kp}, vz PI {g.climb}")
-    print_table(f"Nominellt: motor τ = {NOMINAL.tau_m * 1000:.0f} ms, fördröjning {NOMINAL.delay_s * 1000:.0f} ms",
-                analyse(g, NOMINAL))
+    print(
+        f"Gains: rate {g.rate}, attityd kp {g.attitude_kp}, hastighet PI {g.velocity} b {g.velocity_b}, "
+        f"höjd kp {g.altitude_kp}, vz PI {g.climb}"
+    )
+    print_table(
+        f"Nominellt: motor τ = {NOMINAL.tau_m * 1000:.0f} ms, fördröjning {NOMINAL.delay_s * 1000:.0f} ms",
+        analyse(g, NOMINAL),
+    )
     print_table("Värsta: motor τ = 100 ms, +20 % massa och tröghet, fördröjning 30 ms", analyse(g, WORST))
     print_sensitivity(g)
     if args.step:

@@ -50,6 +50,7 @@ START_HEIGHT_M = 1.0
 @dataclass
 class Box:
     """Låda med yaw. size är (längs, tvärs, höjd) i lådans egen ram."""
+
     center: tuple[float, float, float]
     size: tuple[float, float, float]
     yaw: float
@@ -60,6 +61,7 @@ class Box:
 @dataclass
 class Cylinder:
     """Stående cylinder."""
+
     center: tuple[float, float, float]
     radius: float
     height: float
@@ -70,6 +72,7 @@ class Cylinder:
 @dataclass
 class Gate:
     """En öppning som ska passeras, i ordning. Normalen pekar längs yaw."""
+
     center: tuple[float, float, float]
     yaw: float
     width: float
@@ -130,6 +133,7 @@ def _tuplify(d: dict) -> dict:
 
 # --- Geometri ----------------------------------------------------------------
 
+
 def distance_to(obstacle, p: tuple[float, float, float]) -> float:
     """Avstånd från punkten till primitivens yta (negativt inuti)."""
     px, py, pz = p
@@ -157,6 +161,7 @@ def min_clearance(obstacles, path: list[PathPoint]) -> float:
 
 
 # --- Mittlinjen ----------------------------------------------------------------
+
 
 def _lerp(a: float, b: float, t: float) -> float:
     return a + (b - a) * t
@@ -220,7 +225,7 @@ def path_self_separation(path: list[PathPoint]) -> float:
     sparse = path[::5]
     best = math.inf
     for i, a in enumerate(sparse):
-        for b in sparse[i + 1:]:
+        for b in sparse[i + 1 :]:
             if b.s - a.s > 3 * MIN_PATH_SEPARATION_M:
                 best = min(best, math.hypot(a.x - b.x, a.y - b.y))
     return best
@@ -230,6 +235,7 @@ def path_self_separation(path: list[PathPoint]) -> float:
 #
 # En modul tar en punkt på mittlinjen och returnerar (primitiver, portar).
 # Lokala koordinater: u längs linjen, v åt vänster, z uppåt.
+
 
 def _place(p: PathPoint, u: float, v: float) -> tuple[float, float]:
     c, s = math.cos(p.heading), math.sin(p.heading)
@@ -297,6 +303,7 @@ def module_slalom(rng: random.Random, path: list[PathPoint], i: int, d: float):
 
 # --- Generatorn ----------------------------------------------------------------
 
+
 def generate(seed: int, difficulty: float = 0.5) -> Course:
     if not 0.0 <= difficulty <= 1.0:
         raise ValueError("difficulty ska ligga i [0, 1]")
@@ -310,8 +317,7 @@ def generate(seed: int, difficulty: float = 0.5) -> Course:
     else:
         raise RuntimeError(f"ingen mittlinje utan korsning för seed {seed}")
 
-    course = Course(seed, d, (0.0, 0.0, 0.0, 0.0), (path[-1].x, path[-1].y, 0.0),
-                    reference_path=path)
+    course = Course(seed, d, (0.0, 0.0, 0.0, 0.0), (path[-1].x, path[-1].y, 0.0), reference_path=path)
     # Start- och målplatta, bara för utseendet.
     course.obstacles.append(Box((0.0, 0.0, 0.01), (1.2, 1.2, 0.02), 0.0, "pad"))
     end = path[-1]
@@ -324,8 +330,7 @@ def generate(seed: int, difficulty: float = 0.5) -> Course:
             return False
         for o in parts:
             r = footprint_radius(o)
-            if any(math.hypot(o.center[0] - x, o.center[1] - y) < r + fr + 0.3
-                   for x, y, fr in footprints):
+            if any(math.hypot(o.center[0] - x, o.center[1] - y) < r + fr + 0.3 for x, y, fr in footprints):
                 return False
         return True
 
@@ -336,8 +341,7 @@ def generate(seed: int, difficulty: float = 0.5) -> Course:
             xs = [o.center[0] for o in parts]
             ys = [o.center[1] for o in parts]
             cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
-            r = max(math.hypot(o.center[0] - cx, o.center[1] - cy) + footprint_radius(o)
-                    for o in parts)
+            r = max(math.hypot(o.center[0] - cx, o.center[1] - cy) + footprint_radius(o) for o in parts)
             footprints.append((cx, cy, r))
 
     # Moduler längs linjen. Den första är alltid en port (en tydlig start),

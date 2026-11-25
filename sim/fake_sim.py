@@ -29,7 +29,7 @@ from bridge import DEFAULT_CMD_PORT, DEFAULT_STATE_PORT, Barometer, Lockstep, Of
 
 GRAVITY = 9.81
 THRUST_MIN_N, THRUST_MAX_N = 0.1, 10.0  # ARL_ROBOT_1_THRUSTER.thrust_range
-TAU_UP_S, TAU_DOWN_S = 0.065, 0.005      # tau_inc_range (mitten), tau_dec_range
+TAU_UP_S, TAU_DOWN_S = 0.065, 0.005  # tau_inc_range (mitten), tau_dec_range
 MOTOR_SUBSTEPS = 10
 
 parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -70,8 +70,9 @@ def send_state(az: float):
     if pressure_pa is not None:
         bridge.send_baro(sim_time_us, pressure_pa)
     # Accelerometern mäter specifik kraft: a - g, med g = (0, 0, -GRAVITY).
-    bridge.send_state(sim_time_us, (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, az + GRAVITY),
-                      (0.0, 0.0, z), (0.0, 0.0, vz))
+    bridge.send_state(
+        sim_time_us, (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, az + GRAVITY), (0.0, 0.0, z), (0.0, 0.0, vz)
+    )
 
 
 if not args.no_wait_for_fc:
@@ -115,13 +116,19 @@ while not args.duration or sim_time_us < args.duration * 1e6:
 
     if step % 100 == 0:
         duty_str = " ".join(f"{d:.2f}" for d in duty)
-        print(f"[fake_sim] t={sim_time_us / 1e6:.2f}s z={z:.3f}m vz={vz:.3f}m/s duty=[{duty_str}] "
-              f"fc_paket={bridge.cmd_packets}", flush=True)
+        print(
+            f"[fake_sim] t={sim_time_us / 1e6:.2f}s z={z:.3f}m vz={vz:.3f}m/s duty=[{duty_str}] "
+            f"fc_paket={bridge.cmd_packets}",
+            flush=True,
+        )
 
     if args.realtime:
         time.sleep(max(0.0, wall_start + sim_time_us / 1e6 - time.monotonic()))
 
 session.finish()
 wall = time.monotonic() - wall_start
-print(f"[fake_sim] klart: {step} steg, {bridge.cmd_packets} motorpaket från FC, "
-      f"{sim_time_us / 1e6:.2f}s sim-tid på {wall:.2f}s väggtid", flush=True)
+print(
+    f"[fake_sim] klart: {step} steg, {bridge.cmd_packets} motorpaket från FC, "
+    f"{sim_time_us / 1e6:.2f}s sim-tid på {wall:.2f}s väggtid",
+    flush=True,
+)

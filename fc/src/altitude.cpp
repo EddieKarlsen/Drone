@@ -27,7 +27,9 @@ float pressure_to_altitude(float pressure_pa)
 }
 
 AltitudeFilter::AltitudeFilter(const AltitudeConfig &cfg)
-    : cfg_(cfg), k1_(3.0f * cfg.omega_rad_s), k2_(3.0f * cfg.omega_rad_s * cfg.omega_rad_s),
+    : cfg_(cfg),
+      k1_(3.0f * cfg.omega_rad_s),
+      k2_(3.0f * cfg.omega_rad_s * cfg.omega_rad_s),
       k3_(cfg.omega_rad_s * cfg.omega_rad_s * cfg.omega_rad_s)
 {
 }

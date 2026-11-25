@@ -70,7 +70,10 @@ ZTEST(offboard, test_nonfinite_packet_is_rejected)
 {
     const offboard::Config cfg{};
     const offboard::Packet bad[] = {
-        packet(NAN), packet(0.0f, INFINITY), packet(0.0f, 0.0f, NAN), packet(0.0f, 0.0f, 1.0f, -INFINITY),
+        packet(NAN),
+        packet(0.0f, INFINITY),
+        packet(0.0f, 0.0f, NAN),
+        packet(0.0f, 0.0f, 1.0f, -INFINITY),
     };
     offboard::Receiver r{cfg};
     r.receive(packet(), kT0);

@@ -43,7 +43,7 @@ DEFAULT_VARIANTS = ["facit", "facit_attityd", "filter", "filter_utan_komp"]
 
 
 def parse_seeds(text: str) -> list[int]:
-    """"1-5" -> [1..5], "1,3,7" -> [1, 3, 7], och kombinationer av dem."""
+    """ "1-5" -> [1..5], "1,3,7" -> [1, 3, 7], och kombinationer av dem."""
     seeds = []
     for part in text.split(","):
         a, _, b = part.partition("-")
@@ -52,7 +52,7 @@ def parse_seeds(text: str) -> list[int]:
 
 
 def parse_variant(text: str) -> tuple[str, str, list[str]]:
-    """"namn=binär [sim-argument ...]" -> (namn, binär, argument)."""
+    """ "namn=binär [sim-argument ...]" -> (namn, binär, argument)."""
     name, sep, rest = text.partition("=")
     words = shlex.split(rest)
     if not sep or not name or not words:
@@ -63,8 +63,13 @@ def parse_variant(text: str) -> tuple[str, str, list[str]]:
 def sim_command(args, label: str, seed: int, out: pathlib.Path, extra: list[str]) -> list[str]:
     common = ["--seed", str(seed), "--record", str(out), "--label", label, "--stop-when-done"]
     if args.sim == "isaac":
-        cmd = [str(args.isaac_python), str(SIM_DIR / "launch_hover_env.py"), "--headless",
-               "--max-steps", str(int(args.max_sim_s * 100))]
+        cmd = [
+            str(args.isaac_python),
+            str(SIM_DIR / "launch_hover_env.py"),
+            "--headless",
+            "--max-steps",
+            str(int(args.max_sim_s * 100)),
+        ]
     else:
         cmd = [sys.executable, str(SIM_DIR / "fake_sim.py"), "--duration", str(args.max_sim_s)]
     return cmd + common + args.sim_args + extra
@@ -101,10 +106,22 @@ def run_one(args, label: str, exe: str, extra: list[str], seed: int) -> bool:
             stop(fc)
     wall = time.monotonic() - t0
     ok = (out / "summary.json").exists()
-    (out / "run.json").write_text(json.dumps({
-        "label": label, "seed": seed, "fc_exe": exe, "sim_cmd": cmd, "sim_returncode": rc,
-        "wall_s": round(wall, 1), "created": datetime.datetime.now().isoformat(timespec="seconds"),
-    }, indent=2, ensure_ascii=False) + "\n")
+    (out / "run.json").write_text(
+        json.dumps(
+            {
+                "label": label,
+                "seed": seed,
+                "fc_exe": exe,
+                "sim_cmd": cmd,
+                "sim_returncode": rc,
+                "wall_s": round(wall, 1),
+                "created": datetime.datetime.now().isoformat(timespec="seconds"),
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
     if ok:
         s = json.loads((out / "summary.json").read_text())
         status = "klart" if s.get("complete") else ("FAILSAFE" if s.get("failsafe") else "INTE klart")
@@ -119,14 +136,16 @@ def main(argv=None):
     sim_args = []
     if "--" in argv:
         i = argv.index("--")
-        argv, sim_args = argv[:i], argv[i + 1:]
+        argv, sim_args = argv[:i], argv[i + 1 :]
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--sim", choices=["isaac", "fake"], default="isaac")
     parser.add_argument("--seeds", type=parse_seeds, default=[1, 2, 3], help="t.ex. 1-5 eller 1,4,9 (standard 1-3)")
-    parser.add_argument("--variant", type=parse_variant, action="append", default=[],
-                        help="namn=binär [sim-argument], flera gånger")
-    parser.add_argument("--out", type=pathlib.Path,
-                        default=pathlib.Path("runs/ab") / datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+    parser.add_argument(
+        "--variant", type=parse_variant, action="append", default=[], help="namn=binär [sim-argument], flera gånger"
+    )
+    parser.add_argument(
+        "--out", type=pathlib.Path, default=pathlib.Path("runs/ab") / datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    )
     parser.add_argument("--ref", help="referensvariant i jämförelsen (standard: den första)")
     parser.add_argument("--max-sim-s", type=float, default=60.0, help="längsta sim-tid per körning")
     parser.add_argument("--timeout", type=float, default=600.0, help="längsta väggtid per körning, s")
@@ -135,8 +154,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.sim_args = sim_args
 
-    variants = args.variant or [(v, str(DEFAULT_VARIANT_DIR / v / "fc" / "zephyr" / "zephyr.exe"), [])
-                                for v in DEFAULT_VARIANTS]
+    variants = args.variant or [
+        (v, str(DEFAULT_VARIANT_DIR / v / "fc" / "zephyr" / "zephyr.exe"), []) for v in DEFAULT_VARIANTS
+    ]
     for name, exe, _ in variants:
         if not os.access(exe, os.X_OK):
             sys.exit(f"{name}: hittar ingen körbar FC-binär {exe} (se fc/scripts/build_ab_variants.sh)")

@@ -8,8 +8,8 @@ namespace {
 
 bool finite(const Sample &s)
 {
-    return isfinite(s.roll_rad) && isfinite(s.pitch_rad) && isfinite(s.altitude_m) &&
-           isfinite(s.climb_rate_m_s) && isfinite(s.thrust_n);
+    return isfinite(s.roll_rad) && isfinite(s.pitch_rad) && isfinite(s.altitude_m) && isfinite(s.climb_rate_m_s) &&
+           isfinite(s.thrust_n);
 }
 
 }  // namespace
@@ -54,14 +54,13 @@ const char *fault_name(Fault f)
 
 bool Commander::armed() const
 {
-    return mode_ == Mode::kIdle || mode_ == Mode::kTakeoff || mode_ == Mode::kHover ||
-           mode_ == Mode::kOffboard || mode_ == Mode::kLand;
+    return mode_ == Mode::kIdle || mode_ == Mode::kTakeoff || mode_ == Mode::kHover || mode_ == Mode::kOffboard ||
+           mode_ == Mode::kLand;
 }
 
 bool Commander::sensors_healthy() const
 {
-    return have_sample_ && healthy_since_valid_ &&
-           last_.timestamp_us - healthy_since_us_ >= cfg_.healthy_time_us;
+    return have_sample_ && healthy_since_valid_ && last_.timestamp_us - healthy_since_us_ >= cfg_.healthy_time_us;
 }
 
 Output Commander::output() const
@@ -69,8 +68,8 @@ Output Commander::output() const
     Output o{};
     o.mode = mode_;
     o.motors_armed = armed();
-    o.control_active = mode_ == Mode::kTakeoff || mode_ == Mode::kHover ||
-                       mode_ == Mode::kOffboard || mode_ == Mode::kLand;
+    o.control_active =
+        mode_ == Mode::kTakeoff || mode_ == Mode::kHover || mode_ == Mode::kOffboard || mode_ == Mode::kLand;
     o.altitude_setpoint_m = setpoint_m_;
     if (mode_ == Mode::kOffboard) {
         o.offboard = true;
@@ -165,10 +164,8 @@ Output Commander::update(const Sample &s, const OffboardSetpoint &offboard)
         break;
     }
     case Mode::kLand: {
-        setpoint_m_ = fmaxf(setpoint_m_ - cfg_.descent_rate_m_s * dt_s,
-                            ground_altitude_m_ - cfg_.land_below_ground_m);
-        const bool on_ground = s.thrust_n < cfg_.landed_max_thrust_n &&
-                               fabsf(s.climb_rate_m_s) < cfg_.landed_speed_m_s;
+        setpoint_m_ = fmaxf(setpoint_m_ - cfg_.descent_rate_m_s * dt_s, ground_altitude_m_ - cfg_.land_below_ground_m);
+        const bool on_ground = s.thrust_n < cfg_.landed_max_thrust_n && fabsf(s.climb_rate_m_s) < cfg_.landed_speed_m_s;
         landed_us_ += on_ground ? dt_us : -dt_us;
         if (landed_us_ < 0) {
             landed_us_ = 0;
@@ -191,10 +188,8 @@ bool Commander::request(Command c)
 {
     switch (c) {
     case Command::kArm:
-        if (mode_ != Mode::kDisarmed || !sensors_healthy() ||
-            fabsf(last_.roll_rad) > cfg_.arm_max_tilt_rad ||
-            fabsf(last_.pitch_rad) > cfg_.arm_max_tilt_rad ||
-            fabsf(last_.climb_rate_m_s) > cfg_.landed_speed_m_s) {
+        if (mode_ != Mode::kDisarmed || !sensors_healthy() || fabsf(last_.roll_rad) > cfg_.arm_max_tilt_rad ||
+            fabsf(last_.pitch_rad) > cfg_.arm_max_tilt_rad || fabsf(last_.climb_rate_m_s) > cfg_.landed_speed_m_s) {
             return false;
         }
         ground_altitude_m_ = last_.altitude_m;

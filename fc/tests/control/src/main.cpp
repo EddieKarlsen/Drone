@@ -116,8 +116,8 @@ ZTEST(control, test_velocity_hold_tilts_against_motion)
         s.velocity_xy_m_s[0] = c.vx;
         s.velocity_xy_m_s[1] = c.vy;
         const mixer::Wrench w = fc.update(s, 1.0f, kDt);
-        zassert_true(w.torque_nm[c.axis] * c.sign > 0.0f, "v=(%f, %f) yaw=%f axel %d: %f",
-                     double(c.vx), double(c.vy), double(c.yaw), c.axis, double(w.torque_nm[c.axis]));
+        zassert_true(w.torque_nm[c.axis] * c.sign > 0.0f, "v=(%f, %f) yaw=%f axel %d: %f", double(c.vx), double(c.vy),
+                     double(c.yaw), c.axis, double(w.torque_nm[c.axis]));
         zassert_within(w.torque_nm[1 - c.axis], 0.0f, 1e-4f);
     }
 }
@@ -228,8 +228,8 @@ ZTEST(control, test_velocity_setpoint_tilts_toward_it)
         StateEstimate s = level();
         s.attitude_rad[2] = c.yaw;
         const mixer::Wrench w = fc.update(s, setpoint(1.0f, c.vx, c.vy), kDt);
-        zassert_true(w.torque_nm[c.axis] * c.sign > 0.0f, "sp=(%f, %f) yaw=%f axel %d: %f",
-                     double(c.vx), double(c.vy), double(c.yaw), c.axis, double(w.torque_nm[c.axis]));
+        zassert_true(w.torque_nm[c.axis] * c.sign > 0.0f, "sp=(%f, %f) yaw=%f axel %d: %f", double(c.vx), double(c.vy),
+                     double(c.yaw), c.axis, double(w.torque_nm[c.axis]));
         zassert_within(w.torque_nm[1 - c.axis], 0.0f, 1e-4f);
     }
 }
@@ -400,8 +400,7 @@ struct Quad {
         const float in[3] = {airframe::kInertiaKgM2[0] * inertia_scale, airframe::kInertiaKgM2[1] * inertia_scale,
                              airframe::kInertiaKgM2[2] * inertia_scale};
         const float iw[3] = {in[0] * w[0], in[1] * w[1], in[2] * w[2]};
-        const float gyro[3] = {w[1] * iw[2] - w[2] * iw[1], w[2] * iw[0] - w[0] * iw[2],
-                               w[0] * iw[1] - w[1] * iw[0]};
+        const float gyro[3] = {w[1] * iw[2] - w[2] * iw[1], w[2] * iw[0] - w[0] * iw[2], w[0] * iw[1] - w[1] * iw[0]};
         for (int a = 0; a < 3; a++) {
             w[a] += (tq[a] - gyro[a]) / in[a] * h;
         }
@@ -478,10 +477,7 @@ struct Quad {
         }
     }
 
-    float baro(int64_t t_us)
-    {
-        return pos[2] + baro_drift_m_s * float(t_us) * 1e-6f + noise(baro_noise);
-    }
+    float baro(int64_t t_us) { return pos[2] + baro_drift_m_s * float(t_us) * 1e-6f + noise(baro_noise); }
 
     StateEstimate estimate(int64_t t_us) const
     {
@@ -563,8 +559,7 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, boo
     commander::Commander cmdr{commander::Config{}};
     commander::Mission mission{commander::Mission::Config{}};
     control::FlightController ctrl(control::default_config());
-    const mixer::Mixer<airframe::kNumRotors> mix(airframe::kRotors, airframe::kThrustMinN,
-                                                 airframe::kThrustMaxN);
+    const mixer::Mixer<airframe::kNumRotors> mix(airframe::kRotors, airframe::kThrustMinN, airframe::kThrustMaxN);
     FlightLog log;
     float arm_alt_m = 0.0f;
     bool was_active = false;
@@ -597,8 +592,9 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, boo
             s.climb_rate_m_s = alt_filter.initialized() ? alt_filter.climb_rate() : NAN;
         }
         const commander::OffboardSetpoint sp = planner ? planner(quad, t_us) : commander::OffboardSetpoint{};
-        commander::Output o = cmdr.update({t_us, s.attitude_rad[0], s.attitude_rad[1], s.altitude_m,
-                                           s.climb_rate_m_s, was_active ? ctrl.thrust_n() : 0.0f}, sp);
+        commander::Output o = cmdr.update({t_us, s.attitude_rad[0], s.attitude_rad[1], s.altitude_m, s.climb_rate_m_s,
+                                           was_active ? ctrl.thrust_n() : 0.0f},
+                                          sp);
         commander::Command cmd;
         if (mission.step(t_us, o.mode, cmd, sp.valid) && cmdr.request(cmd)) {
             o = cmdr.output();
@@ -611,7 +607,8 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, boo
             }
             const control::Setpoint csp = {o.altitude_setpoint_m,
                                            {o.velocity_setpoint_m_s[0], o.velocity_setpoint_m_s[1]},
-                                           o.offboard, o.yaw_setpoint_rad};
+                                           o.offboard,
+                                           o.yaw_setpoint_rad};
             w = ctrl.update(s, csp, was_active ? kDt : 0.0f);
         }
         was_active = o.control_active;
@@ -667,8 +664,8 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, boo
                 log.offboard_end_pos[a] = quad.pos[a];
             }
             log.offboard_end_yaw_rad = truth.attitude_rad[2];
-            log.offboard_max_speed_m_s = fmaxf(log.offboard_max_speed_m_s, sqrtf(quad.vel[0] * quad.vel[0] +
-                                                                                 quad.vel[1] * quad.vel[1]));
+            log.offboard_max_speed_m_s =
+                fmaxf(log.offboard_max_speed_m_s, sqrtf(quad.vel[0] * quad.vel[0] + quad.vel[1] * quad.vel[1]));
             log.offboard_est_err_rad =
                 fmaxf(log.offboard_est_err_rad, fmaxf(fabsf(s.attitude_rad[0] - truth.attitude_rad[0]),
                                                       fabsf(s.attitude_rad[1] - truth.attitude_rad[1])));
@@ -692,34 +689,35 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, boo
     return log;
 }
 
-void assert_flight(const FlightLog &log, const char *name, float max_yaw_rad, float max_hover_err_m,
-                   float max_alt_m, float max_drift_m);
+void assert_flight(const FlightLog &log, const char *name, float max_yaw_rad, float max_hover_err_m, float max_alt_m,
+                   float max_drift_m);
 
 void check_flight(const FlightLog &log, const char *name, float max_yaw_rad = 5.0f * kDeg,
                   float max_hover_err_m = 0.05f, float max_alt_m = 1.15f, float max_drift_m = 0.5f)
 {
-    TC_PRINT("%s: topp %d mm, hover-fel %d mm, hover-lutning %d mrad, max lutning %d mrad, "
-             "yaw %d mrad, drift %d mm, skattningsfel %d mrad\n",
-             name, int(log.max_alt_m * 1000), int(log.hover_alt_err_m * 1000),
-             int(log.hover_tilt_rad * 1000), int(log.max_tilt_rad * 1000),
-             int(log.yaw_drift_rad * 1000), int(log.drift_xy_m * 1000), int(log.est_err_rad * 1000));
-    TC_PRINT("%s: höjdskattning max fel %d mm / %d mm/s, arm %d ms, land %d ms, disarm %d ms, "
-             "slutläge %s\n",
-             name, int(log.est_alt_err_m * 1000), int(log.est_vz_err_m_s * 1000),
-             int(log.armed_us / 1000), int(log.land_us / 1000), int(log.disarmed_us / 1000),
-             commander::mode_name(log.final_mode));
+    TC_PRINT(
+        "%s: topp %d mm, hover-fel %d mm, hover-lutning %d mrad, max lutning %d mrad, "
+        "yaw %d mrad, drift %d mm, skattningsfel %d mrad\n",
+        name, int(log.max_alt_m * 1000), int(log.hover_alt_err_m * 1000), int(log.hover_tilt_rad * 1000),
+        int(log.max_tilt_rad * 1000), int(log.yaw_drift_rad * 1000), int(log.drift_xy_m * 1000),
+        int(log.est_err_rad * 1000));
+    TC_PRINT(
+        "%s: höjdskattning max fel %d mm / %d mm/s, arm %d ms, land %d ms, disarm %d ms, "
+        "slutläge %s\n",
+        name, int(log.est_alt_err_m * 1000), int(log.est_vz_err_m_s * 1000), int(log.armed_us / 1000),
+        int(log.land_us / 1000), int(log.disarmed_us / 1000), commander::mode_name(log.final_mode));
     if (log.touchdown_us >= 0) {
-        TC_PRINT("%s: touchdown %d ms, på marken: skattad höjd över markref [%d, %d] mm, "
-                 "max |vz| %d mm/s, landad-villkoret uppfyllt %d %% av stegen\n",
-                 name, int(log.touchdown_us / 1000), int(log.landed_alt_min_m * 1000),
-                 int(log.landed_alt_max_m * 1000), int(log.landed_vz_max_m_s * 1000),
-                 log.landed_steps ? 100 * log.landed_ok_steps / log.landed_steps : 0);
+        TC_PRINT(
+            "%s: touchdown %d ms, på marken: skattad höjd över markref [%d, %d] mm, "
+            "max |vz| %d mm/s, landad-villkoret uppfyllt %d %% av stegen\n",
+            name, int(log.touchdown_us / 1000), int(log.landed_alt_min_m * 1000), int(log.landed_alt_max_m * 1000),
+            int(log.landed_vz_max_m_s * 1000), log.landed_steps ? 100 * log.landed_ok_steps / log.landed_steps : 0);
     }
     assert_flight(log, name, max_yaw_rad, max_hover_err_m, max_alt_m, max_drift_m);
 }
 
-void assert_flight(const FlightLog &log, const char *name, float max_yaw_rad, float max_hover_err_m,
-                   float max_alt_m, float max_drift_m)
+void assert_flight(const FlightLog &log, const char *name, float max_yaw_rad, float max_hover_err_m, float max_alt_m,
+                   float max_drift_m)
 {
     zassert_true(log.mission_done, "%s: uppdraget ska vara klart", name);
     zassert_equal(log.final_mode, commander::Mode::kDisarmed, "%s: slutläge %s", name,
@@ -939,18 +937,21 @@ ZTEST(control, test_closed_loop_mission_with_baro_seeds)
 // (fas 3). 0,75 m = sämsta plus ca 10 %.
 ZTEST(control, test_closed_loop_mission_with_baro_robust_seeds)
 {
-    sweep("baro robust", [](Quad &quad) {
-        quad.mass_kg = 1.2f * airframe::kMassKg;
-        quad.tau_up_s = 0.1f;
-        quad.disturbance_nm[0] = 0.05f;
-        quad.disturbance_nm[1] = -0.05f;
-        quad.gyro_bias[0] = 0.02f;
-        quad.gyro_bias[1] = -0.015f;
-        quad.gyro_bias[2] = 0.005f;
-        quad.gyro_noise = 0.01f;
-        quad.accel_noise = 0.2f;
-        quad.baro_drift_m_s = 0.005f;
-    }, 0.005f * 25.0f + 3.0f * kDeg, 0.75f);
+    sweep(
+        "baro robust",
+        [](Quad &quad) {
+            quad.mass_kg = 1.2f * airframe::kMassKg;
+            quad.tau_up_s = 0.1f;
+            quad.disturbance_nm[0] = 0.05f;
+            quad.disturbance_nm[1] = -0.05f;
+            quad.gyro_bias[0] = 0.02f;
+            quad.gyro_bias[1] = -0.015f;
+            quad.gyro_bias[2] = 0.005f;
+            quad.gyro_noise = 0.01f;
+            quad.accel_noise = 0.2f;
+            quad.baro_drift_m_s = 0.005f;
+        },
+        0.005f * 25.0f + 3.0f * kDeg, 0.75f);
 }
 
 // --- Offboard: en planerare med facit flyger drönaren -------------------------
@@ -982,15 +983,15 @@ commander::OffboardSetpoint goto_planner(const Quad &quad, int64_t t_us)
 void check_offboard_flight(const FlightLog &log, const Quad &quad, const char *name, float max_end_err_m,
                            float max_alt_err_m)
 {
-    const float end_err = sqrtf(powf(log.offboard_end_pos[0] - kTarget[0], 2.0f) +
-                                powf(log.offboard_end_pos[1] - kTarget[1], 2.0f));
+    const float end_err =
+        sqrtf(powf(log.offboard_end_pos[0] - kTarget[0], 2.0f) + powf(log.offboard_end_pos[1] - kTarget[1], 2.0f));
     const float landed_err = sqrtf(powf(quad.pos[0] - kTarget[0], 2.0f) + powf(quad.pos[1] - kTarget[1], 2.0f));
-    TC_PRINT("%s: slut på offboard: fel %d mm i x/y, höjd %d mm, kurs %d mrad; landad %d mm från "
-             "målet; max lutning %d mrad, topp %d mm, max fart %d mm/s, skattningsfel %d mrad\n",
-             name, int(end_err * 1000), int(log.offboard_end_pos[2] * 1000),
-             int(log.offboard_end_yaw_rad * 1000), int(landed_err * 1000), int(log.max_tilt_rad * 1000),
-             int(log.max_alt_m * 1000), int(log.offboard_max_speed_m_s * 1000),
-             int(log.offboard_est_err_rad * 1000));
+    TC_PRINT(
+        "%s: slut på offboard: fel %d mm i x/y, höjd %d mm, kurs %d mrad; landad %d mm från "
+        "målet; max lutning %d mrad, topp %d mm, max fart %d mm/s, skattningsfel %d mrad\n",
+        name, int(end_err * 1000), int(log.offboard_end_pos[2] * 1000), int(log.offboard_end_yaw_rad * 1000),
+        int(landed_err * 1000), int(log.max_tilt_rad * 1000), int(log.max_alt_m * 1000),
+        int(log.offboard_max_speed_m_s * 1000), int(log.offboard_est_err_rad * 1000));
     zassert_true(log.offboard, "%s: kom aldrig till OFFBOARD", name);
     zassert_false(log.failsafe, "%s: failsafe", name);
     zassert_true(log.mission_done, "%s: uppdraget ska vara klart", name);
