@@ -1,0 +1,5 @@
+# Bulk formatting commits, skipped by `git blame`.
+# Enabled by `make hooks` (git config blame.ignoreRevsFile .git-blame-ignore-revs).
+
+# Format C++, C and Python with clang-format and ruff
+c65d88168d38bd92c30ab88c7471c03541b4b4f6
