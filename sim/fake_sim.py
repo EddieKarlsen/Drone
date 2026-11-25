@@ -46,6 +46,7 @@ parser.add_argument("--realtime", action="store_true", help="sov så att sim-tid
 parser.add_argument("--offboard-altitude", type=float, help="skicka offboard-börvärde: höjd över marken i meter")
 parser.add_argument("--offboard-start", type=float, default=0.0, help="sim-sekund då börvärdena börjar")
 parser.add_argument("--offboard-end", type=float, default=math.inf, help="sim-sekund då börvärdena slutar")
+parser.add_argument("--offboard-yaw-deg", type=float, default=0.0, help="offboard heading in degrees (world frame)")
 flight_record.add_args(parser)
 args = parser.parse_args()
 
@@ -107,7 +108,7 @@ while not args.duration or sim_time_us < args.duration * 1e6:
     # av marken inom ett delsteg), som på en riktig accelerometer.
     # Börvärdet före state-paketet, så att FC:n har det när steget körs.
     if offboard and args.offboard_start <= sim_time_us / 1e6 < args.offboard_end:
-        offboard.send(sim_time_us, (0.0, 0.0), args.offboard_altitude, 0.0)
+        offboard.send(sim_time_us, (0.0, 0.0), args.offboard_altitude, math.radians(args.offboard_yaw_deg))
     send_state((vz - vz_before) / args.dt)
     lockstep.wait()
     if session.step(sim_time_us, (0.0, 0.0, z), (0.0, 0.0, vz), (0.0, 0.0, 0.0, 1.0)):

@@ -312,6 +312,25 @@ ZTEST(control, test_yaw_setpoint_is_wrapped)
     zassert_true(w.torque_nm[2] > 0.0f && w.torque_nm[2] < 0.01f, "yaw-moment %f", double(w.torque_nm[2]));
 }
 
+// The yaw setpoint the controller actually flies (for telemetry): the
+// heading locked at reset, replaced by a planner setpoint, and held after
+// the planner stops. Always reported in [-π, π].
+ZTEST(control, test_yaw_setpoint_is_reported)
+{
+    control::FlightController fc(control::default_config());
+    const StateEstimate s = level();
+    fc.reset(0.3f);
+    zassert_within(fc.yaw_setpoint_rad(), 0.3f, 1e-6f);
+    fc.update(s, setpoint(1.0f, 0.0f, 0.0f, true, 1.2f), kDt);
+    zassert_within(fc.yaw_setpoint_rad(), 1.2f, 1e-6f);
+    fc.update(s, 1.0f, kDt);
+    zassert_within(fc.yaw_setpoint_rad(), 1.2f, 1e-6f, "held after the planner stops");
+    fc.update(s, setpoint(1.0f, 0.0f, 0.0f, true, 181.0f * kDeg), kDt);
+    zassert_within(fc.yaw_setpoint_rad(), -179.0f * kDeg, 1e-5f, "wrapped");
+    fc.reset(-181.0f * kDeg);
+    zassert_within(fc.yaw_setpoint_rad(), 179.0f * kDeg, 1e-5f, "wrapped at reset");
+}
+
 // --- Closed loop: 6-DOF-modell -------------------------------------------------
 //
 // Stel kropp med kvaternion-attityd och gyroskopiska termer, fyra motorer
