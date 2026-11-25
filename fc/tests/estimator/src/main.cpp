@@ -342,8 +342,7 @@ ZTEST(estimator, test_accel_comp_holds_tilt_during_acceleration)
 {
     for (const AccelCase &c : kAccelCases) {
         const AccelResult r = accelerate(c, true);
-        zassert_true(r.max_err < 5e-3f, "axel %d lutning %f: max fel %f", c.axis, double(c.tilt),
-                     double(r.max_err));
+        zassert_true(r.max_err < 5e-3f, "axel %d lutning %f: max fel %f", c.axis, double(c.tilt), double(r.max_err));
     }
 }
 
@@ -353,8 +352,8 @@ ZTEST(estimator, test_without_accel_comp_drifts_toward_level)
 {
     for (const AccelCase &c : kAccelCases) {
         const AccelResult r = accelerate(c, false);
-        zassert_true(r.final_err > 0.5f * fabsf(c.tilt), "axel %d lutning %f: slutfel %f", c.axis,
-                     double(c.tilt), double(r.final_err));
+        zassert_true(r.final_err > 0.5f * fabsf(c.tilt), "axel %d lutning %f: slutfel %f", c.axis, double(c.tilt),
+                     double(r.final_err));
     }
 }
 

@@ -200,8 +200,7 @@ ZTEST(altitude, test_converges_to_baro)
     // Efter 3 s (ω·t ≈ 2) ska en bra bit av felet vara borta, men inte allt:
     // barometern får inte bara skrivas över.
     run(f, t, s, 0.0f, 3.0f);
-    zassert_true(fabsf(f.altitude()) < 0.6f && fabsf(f.altitude()) > 0.02f, "h %f",
-                 double(f.altitude()));
+    zassert_true(fabsf(f.altitude()) < 0.6f && fabsf(f.altitude()) > 0.02f, "h %f", double(f.altitude()));
     run(f, t, s, 0.0f, 27.0f);
     zassert_within(f.altitude(), 0.0f, 0.01f, "h %f", double(f.altitude()));
     zassert_within(f.climb_rate(), 0.0f, 0.01f);

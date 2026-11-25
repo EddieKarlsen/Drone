@@ -89,8 +89,10 @@ float wrap_pi(float a)
 }
 
 FlightController::FlightController(const Config &cfg)
-    : cfg_(cfg), rate_{pid::Pid(cfg.rate[0]), pid::Pid(cfg.rate[1]), pid::Pid(cfg.rate[2])},
-      climb_(cfg.climb), velocity_{pid::Pid(cfg.velocity), pid::Pid(cfg.velocity)}
+    : cfg_(cfg),
+      rate_{pid::Pid(cfg.rate[0]), pid::Pid(cfg.rate[1]), pid::Pid(cfg.rate[2])},
+      climb_(cfg.climb),
+      velocity_{pid::Pid(cfg.velocity), pid::Pid(cfg.velocity)}
 {
 }
 
@@ -122,8 +124,8 @@ mixer::Wrench FlightController::update(const StateEstimate &s, const Setpoint &s
     }
 
     // Höjd: P på positionen ger vz-börvärde, PI på vz ger acceleration.
-    climb_sp_ = clamp(cfg_.altitude_kp * (altitude_setpoint_m - s.altitude_m),
-                      -cfg_.max_descent_m_s, cfg_.max_climb_m_s);
+    climb_sp_ =
+        clamp(cfg_.altitude_kp * (altitude_setpoint_m - s.altitude_m), -cfg_.max_descent_m_s, cfg_.max_climb_m_s);
     const float acc = climb_.update(climb_sp_, s.climb_rate_m_s, dt_s);
     // Thrusten verkar längs kroppens z: när drönaren lutar räcker en mindre
     // del till att bära vikten.
@@ -150,8 +152,8 @@ mixer::Wrench FlightController::update(const StateEstimate &s, const Setpoint &s
         wrap_pi(yaw_sp_ - s.attitude_rad[2]),
     };
     for (int a = 0; a < 3; a++) {
-        const float rate_sp = clamp(cfg_.attitude_kp[a] * att_error[a], -cfg_.max_rate_rad_s[a],
-                                    cfg_.max_rate_rad_s[a]);
+        const float rate_sp =
+            clamp(cfg_.attitude_kp[a] * att_error[a], -cfg_.max_rate_rad_s[a], cfg_.max_rate_rad_s[a]);
         w.torque_nm[a] = rate_[a].update(rate_sp, s.rate_rad_s[a], dt_s);
     }
     return w;

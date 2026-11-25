@@ -70,8 +70,7 @@ public:
     // (NaN/inf, dt <= 0 eller för stort) lämnar skattningen orörd.
     // accel_xy_w (valfri): horisontell acceleration i världsramen, m/s²,
     // för accelerationskompensationen. nullptr eller NaN/inf: ingen.
-    void update(const float accel[3], const float gyro[3], float dt_s,
-                const float accel_xy_w[2] = nullptr);
+    void update(const float accel[3], const float gyro[3], float dt_s, const float accel_xy_w[2] = nullptr);
 
     bool initialized() const { return initialized_; }
     // Kvaternion x, y, z, w (kropp -> värld), som sim:ens.

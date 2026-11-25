@@ -2,13 +2,14 @@
 och körskriptets argument (ab_run.py). Ingen FC och inget Isaac behövs.
 """
 
+import argparse
 import json
 import math
 
+import ab_run
 import pytest
 
 import ab_compare
-import ab_run
 import bridge
 import flight_record as fr
 
@@ -57,8 +58,16 @@ def test_quat_to_euler():
 # flyger 0,7 m/s mitt i (40 % översläng), och i inbromsningen −0,3 m/s.
 # Filtret skattar roll 0,01 rad fel och höjden 0,05 m för lågt.
 
-SCHEDULE = [("DISARMED", 1.0), ("IDLE", 1.0), ("TAKEOFF", 2.0), ("HOVER", 3.0), ("OFFBOARD", 4.0),
-            ("HOVER", 3.0), ("LAND", 2.0), ("DISARMED", 1.0)]
+SCHEDULE = [
+    ("DISARMED", 1.0),
+    ("IDLE", 1.0),
+    ("TAKEOFF", 2.0),
+    ("HOVER", 3.0),
+    ("OFFBOARD", 4.0),
+    ("HOVER", 3.0),
+    ("LAND", 2.0),
+    ("DISARMED", 1.0),
+]
 
 
 def synthetic_rows(flags=0):
@@ -77,11 +86,26 @@ def synthetic_rows(flags=0):
                 vx = 0.7 if 1.0 <= tau < 2.0 else 0.5
             if mode == "HOVER" and offboard_done and tau < 1.0:
                 vx = -0.3
-            rows.append({"t": round(t, 6), "mode": mode, "armed": armed,
-                         "flags": flags | (bridge.FLAG_ARMED if armed else 0), "fault": 0,
-                         "pos": (0.0, 0.0, z), "vel": (vx, 0.0, 0.0), "rpy": (0.0, 0.0, 0.0),
-                         "f_rpy": (0.01, 0.0, 0.0), "f_alt": z - 0.05, "f_vz": 0.0,
-                         "alt_sp": 1.0, "vsp": vsp, "yaw_sp": 0.0, "thrust": 12.0, "climb_sp": 0.0})
+            rows.append(
+                {
+                    "t": round(t, 6),
+                    "mode": mode,
+                    "armed": armed,
+                    "flags": flags | (bridge.FLAG_ARMED if armed else 0),
+                    "fault": 0,
+                    "pos": (0.0, 0.0, z),
+                    "vel": (vx, 0.0, 0.0),
+                    "rpy": (0.0, 0.0, 0.0),
+                    "f_rpy": (0.01, 0.0, 0.0),
+                    "f_alt": z - 0.05,
+                    "f_vz": 0.0,
+                    "alt_sp": 1.0,
+                    "vsp": vsp,
+                    "yaw_sp": 0.0,
+                    "thrust": 12.0,
+                    "climb_sp": 0.0,
+                }
+            )
             t += DT
         offboard_done |= mode == "OFFBOARD"
     return rows
@@ -149,8 +173,20 @@ def test_summary_empty():
 
 
 def telemetry(t_us, mode, armed, flags=0, alt=1.0):
-    return bridge.Telemetry(t_us, mode, flags | (bridge.FLAG_ARMED if armed else 0), 0, (0.0, 0.0, 0.0),
-                            alt, 0.0, 1.0, (0.0, 0.0), 0.0, 12.0, 0.0)
+    return bridge.Telemetry(
+        t_us,
+        mode,
+        flags | (bridge.FLAG_ARMED if armed else 0),
+        0,
+        (0.0, 0.0, 0.0),
+        alt,
+        0.0,
+        1.0,
+        (0.0, 0.0),
+        0.0,
+        12.0,
+        0.0,
+    )
 
 
 def test_recorder_done_after_flight():
@@ -192,13 +228,16 @@ def test_recorder_writes_files_and_pairs_steps(tmp_path):
     assert len(lines) == 300
 
 
-@pytest.mark.parametrize("flags, label", [
-    ({"attitude_gt": True, "altitude_gt": True}, "facit"),
-    ({"attitude_gt": True, "altitude_gt": False}, "facit_attityd"),
-    ({"attitude_gt": False, "altitude_gt": True}, "facit_hojd"),
-    ({"attitude_gt": False, "altitude_gt": False}, "filter"),
-    (None, "okänd"),
-])
+@pytest.mark.parametrize(
+    "flags, label",
+    [
+        ({"attitude_gt": True, "altitude_gt": True}, "facit"),
+        ({"attitude_gt": True, "altitude_gt": False}, "facit_attityd"),
+        ({"attitude_gt": False, "altitude_gt": True}, "facit_hojd"),
+        ({"attitude_gt": False, "altitude_gt": False}, "filter"),
+        (None, "okänd"),
+    ],
+)
 def test_default_label(flags, label):
     assert fr.default_label(flags) == label
 
@@ -207,8 +246,12 @@ def test_default_label(flags, label):
 
 
 def fake_summary(label, seed, hover_rms, overshoot=None):
-    s = {"meta": {"label": label, "seed": seed, "sim": "test"}, "complete": True, "failsafe": False,
-         "hover": {"alt_err": {"rms": hover_rms}}}
+    s = {
+        "meta": {"label": label, "seed": seed, "sim": "test"},
+        "complete": True,
+        "failsafe": False,
+        "hover": {"alt_err": {"rms": hover_rms}},
+    }
     if overshoot is not None:
         s["offboard"] = {"overshoot": overshoot}
     return s
@@ -248,13 +291,17 @@ def test_paired_uses_common_seeds_only():
 
 
 def test_report(tmp_path):
-    write_runs(tmp_path, [fake_summary("filter", s, 0.2 + 0.01 * s, 0.45) for s in (1, 2, 3)] +
-               [fake_summary("facit", s, 0.01 * s, 0.40) for s in (1, 2, 3)])
+    write_runs(
+        tmp_path,
+        [fake_summary("filter", s, 0.2 + 0.01 * s, 0.45) for s in (1, 2, 3)]
+        + [fake_summary("facit", s, 0.01 * s, 0.40) for s in (1, 2, 3)],
+    )
     text = ab_compare.report(ab_compare.load([tmp_path]), ref="facit")
     assert "| facit | 1,2,3 | 3/3 | 0 | test |" in text
     assert "## Parade differenser mot facit" in text
-    row = next(line for line in text.splitlines() if line.startswith("| hover: höjdfel RMS") and "±" in line
-               and "(n=" in line)
+    row = next(
+        line for line in text.splitlines() if line.startswith("| hover: höjdfel RMS") and "±" in line and "(n=" in line
+    )
     assert "+200 ± 0* (n=3)" in row
     assert "| offboard: översläng | % |" in text
     assert "fart bakåt" not in text, "mätvärden som saknas i alla varianter visas inte"
@@ -280,5 +327,5 @@ def test_parse_seeds():
 def test_parse_variant():
     assert ab_run.parse_variant("a=/tmp/fc.exe") == ("a", "/tmp/fc.exe", [])
     assert ab_run.parse_variant("b=/tmp/fc.exe --baro-sigma 0.1") == ("b", "/tmp/fc.exe", ["--baro-sigma", "0.1"])
-    with pytest.raises(Exception):
+    with pytest.raises(argparse.ArgumentTypeError):
         ab_run.parse_variant("/tmp/fc.exe")

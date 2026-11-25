@@ -83,13 +83,11 @@ void AttitudeFilter::update(const float accel[3], const float gyro[3], float dt_
             }
         }
         const float ah[3] = {accel[0] / a_norm, accel[1] / a_norm, accel[2] / a_norm};
-        const float e[3] = {ah[1] * v[2] - ah[2] * v[1], ah[2] * v[0] - ah[0] * v[2],
-                            ah[0] * v[1] - ah[1] * v[0]};
+        const float e[3] = {ah[1] * v[2] - ah[2] * v[1], ah[2] * v[0] - ah[0] * v[2], ah[0] * v[1] - ah[1] * v[0]};
         const float kp = aligning ? cfg_.kp_align : cfg_.kp;
         for (int i = 0; i < 3; i++) {
             if (!aligning) {
-                bias_[i] = clamp(bias_[i] - cfg_.ki * e[i] * dt_s, -cfg_.max_bias_rad_s,
-                                 cfg_.max_bias_rad_s);
+                bias_[i] = clamp(bias_[i] - cfg_.ki * e[i] * dt_s, -cfg_.max_bias_rad_s, cfg_.max_bias_rad_s);
             }
             omega[i] += kp * e[i];
         }

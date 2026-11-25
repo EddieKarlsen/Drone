@@ -25,8 +25,7 @@ void Pid::reset()
 
 float Pid::update(float setpoint, float measurement, float dt_s, float feedforward)
 {
-    if (!isfinite(setpoint) || !isfinite(measurement) || !isfinite(dt_s) ||
-        !isfinite(feedforward) || dt_s <= 0.0f) {
+    if (!isfinite(setpoint) || !isfinite(measurement) || !isfinite(dt_s) || !isfinite(feedforward) || dt_s <= 0.0f) {
         return output_;
     }
     // Efter ett glapp finns inget meningsfullt dt: varken I eller D det här samplet.
@@ -57,8 +56,8 @@ float Pid::update(float setpoint, float measurement, float dt_s, float feedforwa
         // en gräns och felet skulle driva den längre ut.
         const float candidate = integral_ + cfg_.ki * error * dt_s;
         const float unclamped = p + candidate + d + feedforward;
-        const bool winding_up = (unclamped > cfg_.out_max && error > 0.0f) ||
-                                (unclamped < cfg_.out_min && error < 0.0f);
+        const bool winding_up =
+            (unclamped > cfg_.out_max && error > 0.0f) || (unclamped < cfg_.out_min && error < 0.0f);
         if (!winding_up) {
             integral_ = clamp(candidate, cfg_.out_min, cfg_.out_max);
         }

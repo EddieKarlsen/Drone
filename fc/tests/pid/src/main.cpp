@@ -14,10 +14,10 @@ namespace {
 
 // zassert_within utvärderar sitt första argument två gånger, vilket anropar
 // update() två gånger. Det här makrot utvärderar uttrycket en gång.
-#define assert_near(expr, expected, tol)                                                           \
-    do {                                                                                           \
-        const float v_ = (expr);                                                                   \
-        zassert_within(v_, expected, tol, #expr " = %f", double(v_));                              \
+#define assert_near(expr, expected, tol)                              \
+    do {                                                              \
+        const float v_ = (expr);                                      \
+        zassert_within(v_, expected, tol, #expr " = %f", double(v_)); \
     } while (0)
 
 constexpr float kTol = 1e-5f;
@@ -194,8 +194,7 @@ ZTEST(pid, test_anti_windup)
             break;
         }
     }
-    zassert_true(steps_to_leave >= 0 && steps_to_leave <= 1, "lämnade mättnad efter %d steg",
-                 steps_to_leave);
+    zassert_true(steps_to_leave >= 0 && steps_to_leave <= 1, "lämnade mättnad efter %d steg", steps_to_leave);
 }
 
 // Villkorlig integration för sig: feedforward tar upp nästan hela

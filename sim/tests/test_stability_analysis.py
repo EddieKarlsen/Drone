@@ -10,7 +10,6 @@ Analysen själv kräver numpy och scipy (Isaac-venvet) och hoppas annars
 import sys
 
 import pytest
-
 from conftest import REPO_DIR
 
 sys.path.insert(0, str(REPO_DIR / "fc" / "analysis"))
@@ -69,6 +68,7 @@ def test_current_gains_are_robust(np):
 # vilket closed-loop-testet bekräftade (test_closed_loop_offboard_goto_worst_case).
 def test_old_attitude_gain_was_unstable_in_worst_case(np):
     from dataclasses import replace
+
     g = replace(stability.read_gains(), attitude_kp=(4.0, 4.0, 2.0))
     worst = stability.analyse(g, stability.WORST)
     assert not worst["hastighet x/y"].stable
@@ -92,6 +92,7 @@ def test_margins_known_case(np):
 # börvärdesvikt.
 def test_velocity_step_matches_isaac_with_old_gain(np):
     from dataclasses import replace
+
     g = replace(stability.read_gains(), attitude_kp=(4.0, 4.0, 2.0), velocity_b=1.0)
     overshoot, t90 = stability.velocity_step(g)
     assert overshoot == pytest.approx(0.18, abs=0.01)
@@ -101,6 +102,7 @@ def test_velocity_step_matches_isaac_with_old_gain(np):
 # Börvärdesvikten tar bort överslängen utan att ändra stabiliteten.
 def test_setpoint_weight_removes_overshoot(np):
     from dataclasses import replace
+
     g = stability.read_gains()
     over, _ = stability.velocity_step(g)
     assert over < 0.05

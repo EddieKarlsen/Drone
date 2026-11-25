@@ -3,6 +3,7 @@
 Inga Isaac-beroenden, ingen FC behövs.
 """
 
+import itertools
 import math
 
 import pytest
@@ -49,6 +50,7 @@ def test_difficulty_out_of_range_is_rejected():
 
 # --- Geometrin ------------------------------------------------------------------
 
+
 def test_distance_to_box_with_yaw():
     box = course.Box((0.0, 0.0, 1.0), (2.0, 0.2, 2.0), math.pi / 2, "t")
     # Vriden 90°: lådan är 2 m lång i y och 0,2 m tjock i x.
@@ -65,6 +67,7 @@ def test_distance_to_cylinder():
 
 
 # --- Flygbarhet -------------------------------------------------------------------
+
 
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("d", DIFFICULTIES)
@@ -91,7 +94,7 @@ def test_path_does_not_cross_itself(courses, seed):
 def test_path_is_smooth_and_above_ground(courses, seed):
     for d in DIFFICULTIES:
         path = courses[seed, d].reference_path
-        for a, b in zip(path, path[1:]):
+        for a, b in itertools.pairwise(path):
             ds = b.s - a.s
             assert math.hypot(b.x - a.x, b.y - a.y) == pytest.approx(ds, rel=1e-3)
             assert abs(b.heading - a.heading) / ds <= 1 / 3.0 + 1e-6  # radie ≥ 3 m

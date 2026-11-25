@@ -62,10 +62,7 @@ struct Rig {
         zassert_equal(c.mode(), Mode::kHover);
     }
     // Ett giltigt börvärde: 1,5 m över marken, på väg mot +x, kurs 90°.
-    void offboard_on()
-    {
-        sp = {true, {1.0f, -0.5f}, 1.5f, float(M_PI) / 2.0f};
-    }
+    void offboard_on() { sp = {true, {1.0f, -0.5f}, 1.5f, float(M_PI) / 2.0f}; }
 };
 
 }  // namespace

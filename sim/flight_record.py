@@ -41,7 +41,7 @@ import bridge
 REPO_DIR = pathlib.Path(__file__).resolve().parents[1]
 
 SETTLE_S = 1.0  # bortse från insvängningen efter varje inträde i HOVER
-BRAKE_S = 3.0   # inbromsningen efter OFFBOARD
+BRAKE_S = 3.0  # inbromsningen efter OFFBOARD
 DONE_AFTER_S = 1.0  # så länge disarmad (eller failsafe) innan körningen räknas som klar
 
 
@@ -124,8 +124,10 @@ def summarize(rows: list[dict], settle_s: float = SETTLE_S, brake_s: float = BRA
     summary["failsafe"] = failsafe
     summary["fault"] = max(r["fault"] for r in rows)
     summary["complete"] = (not failsafe) and "LAND" in modes and modes[-1] == "DISARMED"
-    summary["flags"] = {"attitude_gt": bool(rows[-1]["flags"] & bridge.FLAG_ATTITUDE_GT),
-                        "altitude_gt": bool(rows[-1]["flags"] & bridge.FLAG_ALTITUDE_GT)}
+    summary["flags"] = {
+        "attitude_gt": bool(rows[-1]["flags"] & bridge.FLAG_ATTITUDE_GT),
+        "altitude_gt": bool(rows[-1]["flags"] & bridge.FLAG_ALTITUDE_GT),
+    }
 
     armed = [r for r in rows if r["armed"]]
     summary["flight"] = {
@@ -153,7 +155,8 @@ def summarize(rows: list[dict], settle_s: float = SETTLE_S, brake_s: float = BRA
         if moving:
             overshoot = max(
                 (r["vel"][0] * r["vsp"][0] + r["vel"][1] * r["vsp"][1]) / math.hypot(*r["vsp"]) ** 2 - 1.0
-                for r in moving)
+                for r in moving
+            )
         summary["offboard"] = {
             "duration_s": len(off) * _dt(rows),
             "vel_err": stats(math.hypot(r["vel"][0] - r["vsp"][0], r["vel"][1] - r["vsp"][1]) for r in off),
@@ -167,12 +170,13 @@ def summarize(rows: list[dict], settle_s: float = SETTLE_S, brake_s: float = BRA
         # (överslängen åt fel håll när paketen slutar).
         a, b = segs[-1]
         last = next((r["vsp"] for r in reversed(rows[a:b]) if math.hypot(*r["vsp"]) > 0.05), None)
-        after = [r for r in rows[b:] if r["mode"] == "HOVER" and r["t"] - rows[b]["t"] < brake_s] if b < len(rows) else []
+        after = (
+            [r for r in rows[b:] if r["mode"] == "HOVER" and r["t"] - rows[b]["t"] < brake_s] if b < len(rows) else []
+        )
         if last is not None and after:
             n = math.hypot(*last)
             along = [(r["vel"][0] * last[0] + r["vel"][1] * last[1]) / n for r in after]
-            summary["brake"] = {"reverse_speed": max(0.0, -min(along)),
-                                "speed_xy": stats(_speed_xy(r) for r in after)}
+            summary["brake"] = {"reverse_speed": max(0.0, -min(along)), "speed_xy": stats(_speed_xy(r) for r in after)}
 
     # Skattningsfelet mot facit, medan motorerna är armerade.
     att = [r for r in armed if math.isfinite(r["f_rpy"][0])]
@@ -192,10 +196,33 @@ def _dt(rows) -> float:
 
 # --- Inspelning ---------------------------------------------------------------
 
-CSV_COLUMNS = ["t", "mode", "armed", "flags", "fault",
-               "x", "y", "z", "vx", "vy", "vz", "roll", "pitch", "yaw",
-               "f_roll", "f_pitch", "f_yaw", "f_alt", "f_vz",
-               "alt_sp", "vx_sp", "vy_sp", "yaw_sp", "thrust", "climb_sp"]
+CSV_COLUMNS = [
+    "t",
+    "mode",
+    "armed",
+    "flags",
+    "fault",
+    "x",
+    "y",
+    "z",
+    "vx",
+    "vy",
+    "vz",
+    "roll",
+    "pitch",
+    "yaw",
+    "f_roll",
+    "f_pitch",
+    "f_yaw",
+    "f_alt",
+    "f_vz",
+    "alt_sp",
+    "vx_sp",
+    "vy_sp",
+    "yaw_sp",
+    "thrust",
+    "climb_sp",
+]
 
 
 class FlightRecorder:
@@ -238,13 +265,26 @@ class FlightRecorder:
         for t_us in sorted(self._telem.keys() & self._truth.keys()):
             p = self._telem[t_us]
             pos, vel, rpy = self._truth[t_us]
-            out.append({
-                "t": t_us * 1e-6, "mode": p.mode, "armed": bool(p.flags & bridge.FLAG_ARMED),
-                "flags": p.flags, "fault": p.fault, "pos": pos, "vel": vel, "rpy": rpy,
-                "f_rpy": p.filter_rpy, "f_alt": p.filter_altitude_m, "f_vz": p.filter_climb_rate_m_s,
-                "alt_sp": p.altitude_setpoint_m, "vsp": p.velocity_setpoint_xy, "yaw_sp": p.yaw_setpoint_rad,
-                "thrust": p.thrust_n, "climb_sp": p.climb_setpoint_m_s,
-            })
+            out.append(
+                {
+                    "t": t_us * 1e-6,
+                    "mode": p.mode,
+                    "armed": bool(p.flags & bridge.FLAG_ARMED),
+                    "flags": p.flags,
+                    "fault": p.fault,
+                    "pos": pos,
+                    "vel": vel,
+                    "rpy": rpy,
+                    "f_rpy": p.filter_rpy,
+                    "f_alt": p.filter_altitude_m,
+                    "f_vz": p.filter_climb_rate_m_s,
+                    "alt_sp": p.altitude_setpoint_m,
+                    "vsp": p.velocity_setpoint_xy,
+                    "yaw_sp": p.yaw_setpoint_rad,
+                    "thrust": p.thrust_n,
+                    "climb_sp": p.climb_setpoint_m_s,
+                }
+            )
         return out
 
     def finish(self) -> dict:
@@ -263,10 +303,31 @@ class FlightRecorder:
             w = csv.writer(f)
             w.writerow(CSV_COLUMNS)
             for r in rows:
-                w.writerow([f"{r['t']:.3f}", r["mode"], int(r["armed"]), r["flags"], r["fault"],
-                            *(f"{v:.5g}" for v in (*r["pos"], *r["vel"], *r["rpy"], *r["f_rpy"], r["f_alt"],
-                                                   r["f_vz"], r["alt_sp"], *r["vsp"], r["yaw_sp"], r["thrust"],
-                                                   r["climb_sp"]))])
+                w.writerow(
+                    [
+                        f"{r['t']:.3f}",
+                        r["mode"],
+                        int(r["armed"]),
+                        r["flags"],
+                        r["fault"],
+                        *(
+                            f"{v:.5g}"
+                            for v in (
+                                *r["pos"],
+                                *r["vel"],
+                                *r["rpy"],
+                                *r["f_rpy"],
+                                r["f_alt"],
+                                r["f_vz"],
+                                r["alt_sp"],
+                                *r["vsp"],
+                                r["yaw_sp"],
+                                r["thrust"],
+                                r["climb_sp"],
+                            )
+                        ),
+                    ]
+                )
         (self.out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
         return summary
 
@@ -292,14 +353,19 @@ def add_args(parser):
     g.add_argument("--seed", type=int, default=1, help="seed för barometerns brus och drift")
     g.add_argument("--record", metavar="KATALOG", help="spela in körningen: steps.csv och summary.json")
     g.add_argument("--label", default="", help="variantens namn i inspelningen (standard: från FC:ns flaggor)")
-    g.add_argument("--stop-when-done", action="store_true",
-                   help="avsluta när uppdraget är slut (disarmad efter flygning, eller failsafe)")
+    g.add_argument(
+        "--stop-when-done",
+        action="store_true",
+        help="avsluta när uppdraget är slut (disarmad efter flygning, eller failsafe)",
+    )
 
 
 def git_info() -> dict:
     def run(*cmd):
-        return subprocess.run(["git", "-C", str(REPO_DIR), *cmd], capture_output=True, text=True,
-                              timeout=5).stdout.strip()
+        return subprocess.run(
+            ["git", "-C", str(REPO_DIR), *cmd], capture_output=True, text=True, timeout=5
+        ).stdout.strip()
+
     try:
         return {"rev": run("rev-parse", "--short", "HEAD"), "dirty": bool(run("status", "--porcelain"))}
     except (OSError, subprocess.SubprocessError):
@@ -307,8 +373,14 @@ def git_info() -> dict:
 
 
 def make_meta(args, sim_name: str) -> dict:
-    return {"label": args.label, "seed": args.seed, "sim": sim_name, "argv": sys.argv[1:],
-            "git": git_info(), "created": datetime.datetime.now().isoformat(timespec="seconds")}
+    return {
+        "label": args.label,
+        "seed": args.seed,
+        "sim": sim_name,
+        "argv": sys.argv[1:],
+        "git": git_info(),
+        "created": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
 
 
 class Session:
@@ -345,7 +417,10 @@ class Session:
     def finish(self):
         if self.recorder:
             s = self.recorder.finish()
-            print(f"[record] {s['meta']['label']} seed {s['meta']['seed']}: {s.get('steps', 0)} steg, "
-                  f"{'klart' if s.get('complete') else 'INTE klart'} -> {self.recorder.out_dir}", flush=True)
+            print(
+                f"[record] {s['meta']['label']} seed {s['meta']['seed']}: {s.get('steps', 0)} steg, "
+                f"{'klart' if s.get('complete') else 'INTE klart'} -> {self.recorder.out_dir}",
+                flush=True,
+            )
         if self.telemetry:
             self.telemetry.close()

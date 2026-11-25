@@ -5,17 +5,18 @@ fc/scripts/ncs_env.sh). Inga Isaac-beroenden, ingen FC behövs.
 """
 
 import inspect
+import itertools
 import math
 import re
-import statistics
 import socket
+import statistics
 import struct
 import time
 
 import pytest
+from conftest import REPO_DIR
 
 import bridge
-from conftest import REPO_DIR
 
 FC_DIR = REPO_DIR / "fc"
 
@@ -28,8 +29,9 @@ C_TYPES = {"uint64_t": "Q", "uint8_t": "B", "float": "f"}
 def c_struct_fields(source: str, name: str) -> list[tuple[str, str, int]]:
     """(typ, namn, antal) per fält i en enkel C-struct (skalärer och fasta arrayer)."""
     body = re.search(rf"struct {name} \{{(.*?)\}};", source, re.S).group(1)
-    return [(ctype, field, int(count or 1))
-            for ctype, field, count in re.findall(r"(\w+)\s+(\w+)(?:\[(\d+)\])?;", body)]
+    return [
+        (ctype, field, int(count or 1)) for ctype, field, count in re.findall(r"(\w+)\s+(\w+)(?:\[(\d+)\])?;", body)
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -49,7 +51,7 @@ def test_state_field_order_matches_send_state(sim_imu_fields):
     params = list(inspect.signature(bridge.SimBridge.send_state).parameters)[1:]
     c_names = [name for _, name, _ in sim_imu_fields]
     assert len(params) == len(c_names)
-    for c_name, param in zip(c_names, params):
+    for c_name, param in zip(c_names, params, strict=True):
         assert param == c_name or param.startswith(c_name + "_"), (c_name, param)
 
 
@@ -125,8 +127,11 @@ def test_telemetry_format_matches_telemetry_link(telemetry_header):
 
 def test_telemetry_flags_match_telemetry_link(telemetry_header):
     flags = {k: int(v, 16) for k, v in re.findall(r"#define TELEMETRY_FLAG_(\w+)\s+(0x[0-9a-fA-F]+)", telemetry_header)}
-    assert flags == {"ARMED": bridge.FLAG_ARMED, "ATTITUDE_GT": bridge.FLAG_ATTITUDE_GT,
-                     "ALTITUDE_GT": bridge.FLAG_ALTITUDE_GT}
+    assert flags == {
+        "ARMED": bridge.FLAG_ARMED,
+        "ATTITUDE_GT": bridge.FLAG_ATTITUDE_GT,
+        "ALTITUDE_GT": bridge.FLAG_ALTITUDE_GT,
+    }
 
 
 def test_mode_names_match_commander():
@@ -148,8 +153,27 @@ def test_telemetry_receiver_decodes_packets():
     try:
         addr = rx._sock.getsockname()
         for t in (10_000, 20_000):
-            tx.sendto(struct.pack(bridge.TELEMETRY_FMT, t, 4, bridge.FLAG_ARMED | bridge.FLAG_ALTITUDE_GT, 0,
-                                  0.1, -0.2, 0.3, 1.5, -0.25, 1.6, 0.5, 0.0, 1.57, 12.2, 0.4), addr)
+            tx.sendto(
+                struct.pack(
+                    bridge.TELEMETRY_FMT,
+                    t,
+                    4,
+                    bridge.FLAG_ARMED | bridge.FLAG_ALTITUDE_GT,
+                    0,
+                    0.1,
+                    -0.2,
+                    0.3,
+                    1.5,
+                    -0.25,
+                    1.6,
+                    0.5,
+                    0.0,
+                    1.57,
+                    12.2,
+                    0.4,
+                ),
+                addr,
+            )
         tx.sendto(b"\x00" * 7, addr)  # fel storlek: kastas
         time.sleep(0.05)
         got = rx.drain()
@@ -234,7 +258,7 @@ def test_barometer_noise_and_drift():
     baro = bridge.Barometer(noise_sigma_m=0.0, drift_sigma_m=0.3, drift_tau_s=10.0)
     drift = [bridge.pressure_to_altitude(baro.sample(i * 40_000, 0.0)) for i in range(50_000)]
     assert statistics.stdev(drift) == pytest.approx(0.3, rel=0.25)
-    steps = [b - a for a, b in zip(drift, drift[1:])]
+    steps = [b - a for a, b in itertools.pairwise(drift)]
     # Per steg σ·√(1 − a²) ≈ 2,7 cm vid τ = 10 s (vitt brus på 0,3 m hade gett 42 cm).
     assert statistics.stdev(steps) == pytest.approx(0.3 * math.sqrt(2 * 0.04 / 10.0), rel=0.1)
 
@@ -270,8 +294,14 @@ def send_duty(fc_socket, sim_bridge, duty):
 
 
 def test_send_state_roundtrip(fc_socket, sim_bridge):
-    fields = dict(timestamp_us=123456789, quat_xyzw=(0.1, 0.2, 0.3, 0.9), gyro_b=(1.0, -2.0, 3.0),
-                  accel_b=(0.0, 0.5, 9.81), pos_w=(1.5, -2.5, 0.75), vel_w=(0.0, 0.1, -0.2))
+    fields = dict(
+        timestamp_us=123456789,
+        quat_xyzw=(0.1, 0.2, 0.3, 0.9),
+        gyro_b=(1.0, -2.0, 3.0),
+        accel_b=(0.0, 0.5, 9.81),
+        pos_w=(1.5, -2.5, 0.75),
+        vel_w=(0.0, 0.1, -0.2),
+    )
     sim_bridge.send_state(**fields)
     data, _ = fc_socket.recvfrom(1024)
     assert len(data) == 72

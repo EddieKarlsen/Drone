@@ -22,11 +22,10 @@ constexpr float kTol = 1e-4f;
 
 void assert_wrench_eq(const mixer::Wrench &a, const mixer::Wrench &b)
 {
-    zassert_within(a.thrust_n, b.thrust_n, kTol, "thrust %f != %f", double(a.thrust_n),
-                   double(b.thrust_n));
+    zassert_within(a.thrust_n, b.thrust_n, kTol, "thrust %f != %f", double(a.thrust_n), double(b.thrust_n));
     for (int i = 0; i < 3; i++) {
-        zassert_within(a.torque_nm[i], b.torque_nm[i], kTol, "torque[%d] %f != %f", i,
-                       double(a.torque_nm[i]), double(b.torque_nm[i]));
+        zassert_within(a.torque_nm[i], b.torque_nm[i], kTol, "torque[%d] %f != %f", i, double(a.torque_nm[i]),
+                       double(b.torque_nm[i]));
     }
 }
 

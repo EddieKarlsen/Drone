@@ -118,8 +118,14 @@ class Barometer:
     körningar och tester är reproducerbara.
     """
 
-    def __init__(self, rate_hz: float = 25.0, noise_sigma_m: float = 0.5, drift_sigma_m: float = 0.3,
-                 drift_tau_s: float = 300.0, seed: int = 1):
+    def __init__(
+        self,
+        rate_hz: float = 25.0,
+        noise_sigma_m: float = 0.5,
+        drift_sigma_m: float = 0.3,
+        drift_tau_s: float = 300.0,
+        seed: int = 1,
+    ):
         self.period_us = int(round(1e6 / rate_hz))
         self.noise_sigma_m = noise_sigma_m
         self.drift_sigma_m = drift_sigma_m
@@ -151,8 +157,13 @@ class SimBridge:
     svaret räknas FC:n som ansluten och lockstep kan användas.
     """
 
-    def __init__(self, cmd_port: int = DEFAULT_CMD_PORT, state_port: int = DEFAULT_STATE_PORT,
-                 host: str = "127.0.0.1", baro_port: int = DEFAULT_BARO_PORT):
+    def __init__(
+        self,
+        cmd_port: int = DEFAULT_CMD_PORT,
+        state_port: int = DEFAULT_STATE_PORT,
+        host: str = "127.0.0.1",
+        baro_port: int = DEFAULT_BARO_PORT,
+    ):
         self._cmd_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._cmd_sock.setblocking(False)
         self._cmd_sock.bind((host, cmd_port))

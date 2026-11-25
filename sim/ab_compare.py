@@ -42,9 +42,38 @@ METRICS = [
 ]
 
 # t-fördelningens 97,5 %-kvantil för df = 1..30, annars normalfördelningen.
-_T975 = [12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145,
-         2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048,
-         2.045, 2.042]
+_T975 = [
+    12.706,
+    4.303,
+    3.182,
+    2.776,
+    2.571,
+    2.447,
+    2.365,
+    2.306,
+    2.262,
+    2.228,
+    2.201,
+    2.179,
+    2.160,
+    2.145,
+    2.131,
+    2.120,
+    2.110,
+    2.101,
+    2.093,
+    2.086,
+    2.080,
+    2.074,
+    2.069,
+    2.064,
+    2.060,
+    2.056,
+    2.052,
+    2.048,
+    2.045,
+    2.042,
+]
 
 
 def t975(df: int) -> float:
@@ -104,10 +133,15 @@ def report(runs: dict[str, dict[int, dict]], ref: str | None = None) -> str:
         sims = ", ".join(sorted({s.get("meta", {}).get("sim", "?") for s in r.values()}))
         lines.append(f"| {label} | {','.join(map(str, sorted(r)))} | {complete}/{len(r)} | {failsafe} | {sims} |")
 
-    lines += ["", "## Mätvärden", "",
-              "Medel ± std över seeds, [sämsta]. Sämsta = största värdet (för yaw-medel: största beloppet).", "",
-              "| mätvärde | enhet | " + " | ".join(labels) + " |",
-              "|---|---|" + "---|" * len(labels)]
+    lines += [
+        "",
+        "## Mätvärden",
+        "",
+        "Medel ± std över seeds, [sämsta]. Sämsta = största värdet (för yaw-medel: största beloppet).",
+        "",
+        "| mätvärde | enhet | " + " | ".join(labels) + " |",
+        "|---|---|" + "---|" * len(labels),
+    ]
     for key, title, scale, unit in METRICS:
         cells = []
         for label in labels:
@@ -124,11 +158,15 @@ def report(runs: dict[str, dict[int, dict]], ref: str | None = None) -> str:
 
     others = [label for label in labels if label != ref]
     if others:
-        lines += ["", f"## Parade differenser mot {ref}", "",
-                  "Variant − referens på samma seed, medel och 95 %-konfidensintervall. "
-                  "`*` = intervallet innehåller inte 0.", "",
-                  "| mätvärde | enhet | " + " | ".join(others) + " |",
-                  "|---|---|" + "---|" * len(others)]
+        lines += [
+            "",
+            f"## Parade differenser mot {ref}",
+            "",
+            "Variant − referens på samma seed, medel och 95 %-konfidensintervall. `*` = intervallet innehåller inte 0.",
+            "",
+            "| mätvärde | enhet | " + " | ".join(others) + " |",
+            "|---|---|" + "---|" * len(others),
+        ]
         for key, title, scale, unit in METRICS:
             cells = []
             for label in others:

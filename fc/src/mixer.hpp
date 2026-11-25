@@ -71,8 +71,7 @@ public:
         float f_thrust[N];
         float tq_lo = 0.0f, tq_hi = 0.0f;
         for (size_t i = 0; i < N; i++) {
-            f_torque[i] = m_[i][1] * w.torque_nm[0] + m_[i][2] * w.torque_nm[1] +
-                          m_[i][3] * w.torque_nm[2];
+            f_torque[i] = m_[i][1] * w.torque_nm[0] + m_[i][2] * w.torque_nm[1] + m_[i][3] * w.torque_nm[2];
             f_thrust[i] = m_[i][0] * w.thrust_n;
             tq_lo = i == 0 ? f_torque[i] : (f_torque[i] < tq_lo ? f_torque[i] : tq_lo);
             tq_hi = i == 0 ? f_torque[i] : (f_torque[i] > tq_hi ? f_torque[i] : tq_hi);
