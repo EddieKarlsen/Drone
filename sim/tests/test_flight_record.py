@@ -2,13 +2,14 @@
 och körskriptets argument (ab_run.py). Ingen FC och inget Isaac behövs.
 """
 
+import argparse
 import json
 import math
 
+import ab_run
 import pytest
 
 import ab_compare
-import ab_run
 import bridge
 import flight_record as fr
 
@@ -280,5 +281,5 @@ def test_parse_seeds():
 def test_parse_variant():
     assert ab_run.parse_variant("a=/tmp/fc.exe") == ("a", "/tmp/fc.exe", [])
     assert ab_run.parse_variant("b=/tmp/fc.exe --baro-sigma 0.1") == ("b", "/tmp/fc.exe", ["--baro-sigma", "0.1"])
-    with pytest.raises(Exception):
+    with pytest.raises(argparse.ArgumentTypeError):
         ab_run.parse_variant("/tmp/fc.exe")

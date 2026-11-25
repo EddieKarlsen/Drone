@@ -1,0 +1,30 @@
+# Static analysis for fc/ (C++). Run via `make tidy`, which uses the
+# compile_commands.json from a regular gcc build. clang-tidy only parses
+# the code with clang; the firmware is still built with gcc.
+# Disabled on purpose: EnumCastOutOfRange (Zephyr private sensor channels are
+# cast past the enum), performance-enum-size (C header enums follow Zephyr).
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-macro-parentheses,
+  clang-analyzer-*,
+  -clang-analyzer-security.insecureAPI.*,
+  -clang-analyzer-optin.core.EnumCastOutOfRange,
+  cppcoreguidelines-init-variables,
+  cppcoreguidelines-pro-type-member-init,
+  cppcoreguidelines-slicing,
+  misc-redundant-expression,
+  misc-unused-parameters,
+  performance-*,
+  -performance-enum-size,
+  readability-container-size-empty,
+  readability-make-member-function-const,
+  readability-misleading-indentation,
+  readability-redundant-*,
+  readability-simplify-boolean-expr
+# Only report findings in our own sources, not in Zephyr headers.
+HeaderFilterRegex: '.*/fc/(src|include|tests)/.*'
+WarningsAsErrors: ''
+FormatStyle: file

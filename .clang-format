@@ -1,0 +1,23 @@
+# Code style for fc/ (C/C++). Matches the existing hand-written style:
+# 4-space indent, function braces on their own line, 120 columns.
+BasedOnStyle: Google
+Language: Cpp
+Standard: c++17
+IndentWidth: 4
+ColumnLimit: 120
+AccessModifierOffset: -4
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterFunction: true
+AllowShortFunctionsOnASingleLine: InlineOnly
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+DerivePointerAlignment: false
+PointerAlignment: Right
+SpacesBeforeTrailingComments: 2
+IncludeBlocks: Preserve
+SortIncludes: false
+AlignTrailingComments:
+  Kind: Leave
+IndentCaseLabels: false

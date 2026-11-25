@@ -1,0 +1,39 @@
+# Git hooks: run `pre-commit install` once per clone (or `make hooks`).
+# Run on everything with `pre-commit run --all-files` (or `make lint`).
+# Slow checks (twister, integration tests, clang-tidy) are not here;
+# they are run with `make test`, `make integ` and `make tidy`.
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+
+  - repo: https://github.com/pre-commit/mirrors-clang-format
+    rev: v23.1.5
+    hooks:
+      - id: clang-format
+        types_or: [c, c++]
+        files: ^fc/
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: local
+    hooks:
+      # Fast Python tests that do not need the FC binary (a few seconds).
+      # Needs the Isaac venv for numpy/scipy (stability analysis).
+      - id: sim-unit-tests
+        name: sim unit tests (no FC)
+        language: system
+        entry: bash -c 'cd sim && ~/ISAC/.venv/bin/python3 -m pytest -q -x --deselect tests/test_fc_integration.py tests'
+        pass_filenames: false
+        files: ^(sim/|fc/analysis/|fc/src/flight_control\.cpp|fc/src/airframe\.hpp)

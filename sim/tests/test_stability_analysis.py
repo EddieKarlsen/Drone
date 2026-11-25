@@ -10,7 +10,6 @@ Analysen själv kräver numpy och scipy (Isaac-venvet) och hoppas annars
 import sys
 
 import pytest
-
 from conftest import REPO_DIR
 
 sys.path.insert(0, str(REPO_DIR / "fc" / "analysis"))

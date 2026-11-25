@@ -1,0 +1,28 @@
+# Lint and format config for the Python side (sim/, fc/analysis/).
+line-length = 120
+target-version = "py311"  # Isaac venv is Python 3.11
+
+[lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes: unused imports/variables, undefined names
+    "B",        # bugbear: likely bugs (mutable defaults, loop closures, ...)
+    "I",        # import sorting
+    "UP",       # pyupgrade: modern syntax for the target version
+    "SIM",      # simplifications
+    "NPY",      # numpy-specific rules
+]
+ignore = [
+    "E501",     # line length is handled by the formatter
+    "E741",     # ambiguous names like l/I are common in physics code
+    "SIM108",   # ternaries are not always clearer
+    "SIM105",   # try/except/pass is as clear as contextlib.suppress
+    "SIM115",   # the FC test fixture holds its log file open on purpose
+]
+
+[lint.isort]
+# sim/ scripts import each other as top-level modules (import bridge).
+known-first-party = ["bridge", "course", "flight_record", "ab_compare", "fake_sim", "stability"]
+
+[format]
+quote-style = "double"

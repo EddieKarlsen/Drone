@@ -33,10 +33,11 @@ import argparse
 import math
 import pathlib
 
+from isaaclab.app import AppLauncher
+
 import course as course_mod
 import flight_record
 from bridge import DEFAULT_CMD_PORT, DEFAULT_STATE_PORT, Barometer, Lockstep, OffboardLink, OffboardScript, SimBridge
-from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description="Drone hover-loop (fas 1)")
 parser.add_argument("--cmd-port", type=int, default=DEFAULT_CMD_PORT, help="UDP-port sim lyssnar på för motor-duty från FC:n")
@@ -72,9 +73,8 @@ simulation_app = app_launcher.app
 
 # Isaac Lab/Sim-moduler måste importeras EFTER att AppLauncher startat
 # Kit-processen ovan -- annars kraschar importen.
-import torch  # noqa: E402
-
 import isaaclab.sim as sim_utils  # noqa: E402
+import torch  # noqa: E402
 from isaaclab.utils.math import axis_angle_from_quat, quat_apply_inverse, quat_conjugate, quat_mul  # noqa: E402
 from isaaclab_assets.robots.arl_robot_1 import ARL_ROBOT_1_CFG  # noqa: E402
 from isaaclab_contrib.assets import Multirotor  # noqa: E402

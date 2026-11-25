@@ -21,9 +21,9 @@ import sys
 import time
 
 import pytest
+from conftest import SIM_DIR
 
 import bridge
-from conftest import SIM_DIR
 
 FC_EXE = os.environ.get("DRONE_FC_EXE")
 pytestmark = pytest.mark.skipif(not FC_EXE, reason="DRONE_FC_EXE inte satt (se fc/scripts/run_integration.sh)")
@@ -479,7 +479,7 @@ def test_altitude_filter_during_mission(fc, baro_args, max_h_mm, max_vz_mm_s):
     for truth in hover_truth[1:]:
         assert abs(truth - 1000) < max_h_mm + 50, hover_truth
     # Första raden kan täcka initieringen (medelvärdet av 1 s barometer).
-    for h, truth, max_err_h, max_err_vz, bias, rejected in lines[1:]:
+    for _h, _truth, max_err_h, max_err_vz, _bias, rejected in lines[1:]:
         assert max_err_h < max_h_mm, lines
         assert max_err_vz < max_vz_mm_s, lines
         assert rejected == 0, lines

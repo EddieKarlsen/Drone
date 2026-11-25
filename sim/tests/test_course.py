@@ -3,6 +3,7 @@
 Inga Isaac-beroenden, ingen FC behövs.
 """
 
+import itertools
 import math
 
 import pytest
@@ -91,7 +92,7 @@ def test_path_does_not_cross_itself(courses, seed):
 def test_path_is_smooth_and_above_ground(courses, seed):
     for d in DIFFICULTIES:
         path = courses[seed, d].reference_path
-        for a, b in zip(path, path[1:]):
+        for a, b in itertools.pairwise(path):
             ds = b.s - a.s
             assert math.hypot(b.x - a.x, b.y - a.y) == pytest.approx(ds, rel=1e-3)
             assert abs(b.heading - a.heading) / ds <= 1 / 3.0 + 1e-6  # radie ≥ 3 m

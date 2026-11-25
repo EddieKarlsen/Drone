@@ -5,17 +5,18 @@ fc/scripts/ncs_env.sh). Inga Isaac-beroenden, ingen FC behövs.
 """
 
 import inspect
+import itertools
 import math
 import re
-import statistics
 import socket
+import statistics
 import struct
 import time
 
 import pytest
+from conftest import REPO_DIR
 
 import bridge
-from conftest import REPO_DIR
 
 FC_DIR = REPO_DIR / "fc"
 
@@ -49,7 +50,7 @@ def test_state_field_order_matches_send_state(sim_imu_fields):
     params = list(inspect.signature(bridge.SimBridge.send_state).parameters)[1:]
     c_names = [name for _, name, _ in sim_imu_fields]
     assert len(params) == len(c_names)
-    for c_name, param in zip(c_names, params):
+    for c_name, param in zip(c_names, params, strict=True):
         assert param == c_name or param.startswith(c_name + "_"), (c_name, param)
 
 
@@ -234,7 +235,7 @@ def test_barometer_noise_and_drift():
     baro = bridge.Barometer(noise_sigma_m=0.0, drift_sigma_m=0.3, drift_tau_s=10.0)
     drift = [bridge.pressure_to_altitude(baro.sample(i * 40_000, 0.0)) for i in range(50_000)]
     assert statistics.stdev(drift) == pytest.approx(0.3, rel=0.25)
-    steps = [b - a for a, b in zip(drift, drift[1:])]
+    steps = [b - a for a, b in itertools.pairwise(drift)]
     # Per steg σ·√(1 − a²) ≈ 2,7 cm vid τ = 10 s (vitt brus på 0,3 m hade gett 42 cm).
     assert statistics.stdev(steps) == pytest.approx(0.3 * math.sqrt(2 * 0.04 / 10.0), rel=0.1)
 

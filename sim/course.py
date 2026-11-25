@@ -138,7 +138,7 @@ def distance_to(obstacle, p: tuple[float, float, float]) -> float:
         dx, dy = px - cx, py - cy
         c, s = math.cos(obstacle.yaw), math.sin(obstacle.yaw)
         local = (c * dx + s * dy, -s * dx + c * dy, pz - cz)
-        q = [abs(v) - h / 2 for v, h in zip(local, obstacle.size)]
+        q = [abs(v) - h / 2 for v, h in zip(local, obstacle.size, strict=True)]
     else:
         q = [math.hypot(px - cx, py - cy) - obstacle.radius, abs(pz - cz) - obstacle.height / 2]
     outside = math.sqrt(sum(max(v, 0.0) ** 2 for v in q))
