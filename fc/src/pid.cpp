@@ -36,7 +36,7 @@ float Pid::update(float setpoint, float measurement, float dt_s, float feedforwa
     }
 
     const float error = setpoint - measurement;
-    const float p = cfg_.kp * error;
+    const float p = cfg_.kp * (cfg_.setpoint_weight * setpoint - measurement);
 
     float d = 0.0f;
     if (have_prev_) {

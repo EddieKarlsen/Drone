@@ -277,3 +277,183 @@ ZTEST(estimator, test_quaternion_stays_normalized)
     const float *q = f.quat();
     zassert_within(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3], 1.0f, 1e-5f);
 }
+
+// --- Accelerationskompensation ---------------------------------------------------
+//
+// En multirotor i konstant acceleration i sidled lutar så att thrusten ger
+// accelerationen. Accelerometern mäter då bara thrusten, längs kroppens z:
+// f = (0, 0, g/cos θ), och utan kompensation ser det ut som "plant". Med
+// den kända accelerationen a_w (världsram) jämför filtret i stället med
+// Rᵀ·(a_w + g·ẑ), och lutningen står kvar.
+
+namespace {
+
+struct AccelCase {
+    int axis;     // 0 = roll (acceleration i −y), 1 = pitch (acceleration i +x)
+    float tilt;   // rad
+};
+
+// Vila 2 s (initiering och inriktning), luta upp på 0,5 s, håll 5 s.
+// Returnerar största |fel| i lutningen under hållningen och slutfelet.
+struct AccelResult {
+    float max_err, final_err;
+};
+
+AccelResult accelerate(const AccelCase &c, bool comp, const float *override_aw = nullptr)
+{
+    estimator::AttitudeFilter f{estimator::Config{}};
+    const float rest[3] = {0.0f, 0.0f, kG};
+    const float zero[3] = {};
+    const float zero_aw[2] = {};
+    for (int i = 0; i < 200; i++) {
+        f.update(rest, zero, kDt, comp ? zero_aw : nullptr);
+    }
+    constexpr float kRampS = 0.5f;
+    AccelResult r{0.0f, 0.0f};
+    const int ramp = int(kRampS / kDt), hold = int(5.0f / kDt);
+    for (int i = 1; i <= ramp + hold; i++) {
+        const float tilt = i <= ramp ? c.tilt * float(i) / float(ramp) : c.tilt;
+        float gyro[3] = {};
+        gyro[c.axis] = i <= ramp ? c.tilt / kRampS : 0.0f;
+        const float a[3] = {0.0f, 0.0f, kG / cosf(tilt)};
+        float aw[2] = {};
+        if (c.axis == 1) {
+            aw[0] = kG * tanf(tilt);
+        } else {
+            aw[1] = -kG * tanf(tilt);
+        }
+        f.update(a, gyro, kDt, override_aw ? override_aw : (comp ? aw : nullptr));
+        float rpy[3];
+        f.euler(rpy);
+        const float err = fabsf(rpy[c.axis] - tilt);
+        if (i > ramp) {
+            r.max_err = fmaxf(r.max_err, err);
+        }
+        r.final_err = err;
+    }
+    return r;
+}
+
+const AccelCase kAccelCases[] = {{1, 0.15f}, {1, -0.2f}, {0, 0.15f}, {0, -0.1f}};
+
+}  // namespace
+
+ZTEST(estimator, test_accel_comp_holds_tilt_during_acceleration)
+{
+    for (const AccelCase &c : kAccelCases) {
+        const AccelResult r = accelerate(c, true);
+        zassert_true(r.max_err < 5e-3f, "axel %d lutning %f: max fel %f", c.axis, double(c.tilt),
+                     double(r.max_err));
+    }
+}
+
+// Begränsningen som kompensationen tar bort: utan den dras skattningen mot
+// "plant" (estimator.hpp).
+ZTEST(estimator, test_without_accel_comp_drifts_toward_level)
+{
+    for (const AccelCase &c : kAccelCases) {
+        const AccelResult r = accelerate(c, false);
+        zassert_true(r.final_err > 0.5f * fabsf(c.tilt), "axel %d lutning %f: slutfel %f", c.axis,
+                     double(c.tilt), double(r.final_err));
+    }
+}
+
+// a_w = 0 är samma sak som ingen kompensation (vila, svävning).
+ZTEST(estimator, test_accel_comp_zero_is_uncompensated)
+{
+    float a[3];
+    accel_at(10.0f * kDeg, -5.0f * kDeg, a);
+    const float g[3] = {0.01f, -0.02f, 0.0f};
+    const float zero_aw[2] = {};
+    estimator::AttitudeFilter plain{estimator::Config{}}, comp{estimator::Config{}};
+    const float level[3] = {0.0f, 0.0f, kG};
+    plain.update(level, g, kDt);
+    comp.update(level, g, kDt, zero_aw);
+    for (int i = 0; i < 500; i++) {
+        plain.update(a, g, kDt);
+        comp.update(a, g, kDt, zero_aw);
+    }
+    for (int i = 0; i < 4; i++) {
+        zassert_within(plain.quat()[i], comp.quat()[i], 1e-6f, "q[%d]", i);
+    }
+    for (int i = 0; i < 3; i++) {
+        zassert_within(plain.gyro_bias()[i], comp.gyro_bias()[i], 1e-6f, "bias[%d]", i);
+    }
+}
+
+// Ogiltig a_w (NaN/inf) används inte: filtret korrigerar som utan kompensation.
+ZTEST(estimator, test_accel_comp_ignores_non_finite)
+{
+    const float bad[][2] = {{NAN, 0.0f}, {0.0f, INFINITY}};
+    for (const auto &aw : bad) {
+        const AccelResult with_bad = accelerate(kAccelCases[0], true, aw);
+        const AccelResult plain = accelerate(kAccelCases[0], false);
+        zassert_within(with_bad.final_err, plain.final_err, 1e-6f);
+    }
+}
+
+// --- Accelerationen ur hastigheten ------------------------------------------------
+
+ZTEST(estimator, test_horizontal_accel_needs_two_samples)
+{
+    estimator::HorizontalAccel d{estimator::HorizontalAccelConfig{}};
+    zassert_false(d.valid());
+    const float v[2] = {1.0f, 2.0f};
+    d.update(v, kDt);
+    zassert_false(d.valid(), "en hastighet ger ingen derivata");
+    d.update(v, kDt);
+    zassert_true(d.valid());
+    zassert_within(d.accel()[0], 0.0f, 1e-6f);
+    zassert_within(d.accel()[1], 0.0f, 1e-6f);
+}
+
+// Konstant acceleration: derivatan når den efter några tidskonstanter.
+ZTEST(estimator, test_horizontal_accel_tracks_ramp)
+{
+    estimator::HorizontalAccel d{estimator::HorizontalAccelConfig{}};
+    for (int i = 0; i <= 100; i++) {
+        const float t = float(i) * kDt;
+        const float v[2] = {1.5f * t, -0.5f * t};
+        d.update(v, kDt);
+    }
+    zassert_within(d.accel()[0], 1.5f, 0.01f, "ax %f", double(d.accel()[0]));
+    zassert_within(d.accel()[1], -0.5f, 0.01f, "ay %f", double(d.accel()[1]));
+}
+
+// Ett hopp i hastigheten (brus, tappat sampel) dämpas av lågpasset: ett
+// steg på 0,1 m/s ger inte 10 m/s² ut.
+ZTEST(estimator, test_horizontal_accel_is_low_pass)
+{
+    const estimator::HorizontalAccelConfig cfg{};
+    estimator::HorizontalAccel d{cfg};
+    const float v0[2] = {0.0f, 0.0f}, v1[2] = {0.1f, 0.0f};
+    d.update(v0, kDt);
+    d.update(v0, kDt);
+    d.update(v1, kDt);
+    const float expected = 0.1f / kDt * kDt / (cfg.tau_s + kDt);
+    zassert_within(d.accel()[0], expected, 1e-4f, "ax %f", double(d.accel()[0]));
+    zassert_true(d.accel()[0] < 0.5f * 0.1f / kDt);
+}
+
+// NaN/inf eller ogiltigt dt: derivatan börjar om och är ogiltig tills två
+// nya hastigheter har kommit.
+ZTEST(estimator, test_horizontal_accel_restarts_on_invalid_input)
+{
+    estimator::HorizontalAccel d{estimator::HorizontalAccelConfig{}};
+    const float v[2] = {1.0f, 0.0f}, bad[2] = {NAN, 0.0f};
+    d.update(v, kDt);
+    d.update(v, kDt);
+    zassert_true(d.valid());
+    d.update(bad, kDt);
+    zassert_false(d.valid());
+    d.update(v, kDt);
+    zassert_false(d.valid());
+    d.update(v, kDt);
+    zassert_true(d.valid());
+
+    d.update(v, 0.0f);
+    zassert_false(d.valid(), "dt = 0");
+    d.update(v, kDt);
+    d.update(v, 1.0f);
+    zassert_false(d.valid(), "för stort dt (glapp)");
+}

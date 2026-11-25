@@ -37,15 +37,27 @@ Config default_config()
     // Yaw-momentet kommer från rotorernas motmoment (0,07 Nm/N), så det
     // finns mycket mindre att ta av.
     c.rate[2] = rate_pid(0.05f, 0.1f, 0.0f, 0.2f);
-    c.attitude_kp[0] = 4.0f;
-    c.attitude_kp[1] = 4.0f;
-    c.attitude_kp[2] = 2.0f;
+    // Attityd-kp: attitydloopen ska vara klart långsammare än rate-loopen
+    // (som motorfördröjningen begränsar till ca 8 rad/s). Med 4 låg den på
+    // 5,5 rad/s, bara 1,4 gånger under, och var nästan odämpad med
+    // långsammare motorer, mer tröghet och fördröjning (fasmarginal 9°).
+    // Med 3 (1,5 för yaw) är marginalen 67° nominellt och 38° i det fallet.
+    // Se fc/analysis/stability.py och test_closed_loop_offboard_goto_worst_case.
+    c.attitude_kp[0] = 3.0f;
+    c.attitude_kp[1] = 3.0f;
+    c.attitude_kp[2] = 1.5f;
     c.max_rate_rad_s[0] = 3.0f;
     c.max_rate_rad_s[1] = 3.0f;
     c.max_rate_rad_s[2] = 1.5f;
 
     c.velocity.kp = 1.5f;
     c.velocity.ki = 0.5f;
+    // Börvärdesvikt: överslängen vid ett hastighetssteg kommer från PI:ns
+    // nolla (−ki/kp), inte från stabiliteten. Med b = 0,7 ser P-delen bara
+    // 70 % av börvärdet: 22 → 0 % översläng i modellen, 90 % av farten
+    // efter 1,6 s i stället för 1,0 s. Återkopplingen är oförändrad, så
+    // hover och störningar påverkas inte. Se fc/analysis/stability.py --b.
+    c.velocity.setpoint_weight = 0.7f;
     c.velocity.out_min = -3.5f;  // ≈ g·tan(20°)
     c.velocity.out_max = 3.5f;
     c.max_tilt_rad = 0.35f;  // 20°

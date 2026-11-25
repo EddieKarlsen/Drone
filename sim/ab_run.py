@@ -1,6 +1,6 @@
 """Kör en A/B-matris: varje variant (FC-binär + sim-argument) med samma seeds.
 
-    fc/scripts/build_ab_variants.sh        # bygger facit, facit_attityd och filter
+    fc/scripts/build_ab_variants.sh        # bygger facit, facit_attityd, filter och filter_utan_komp
     python3 sim/ab_run.py --sim isaac --seeds 1-5 --out runs/ab/diag \\
         --variant facit=/tmp/drone_ab/facit/fc/zephyr/zephyr.exe \\
         --variant facit_attityd=/tmp/drone_ab/facit_attityd/fc/zephyr/zephyr.exe \\
@@ -9,7 +9,7 @@
         -- --spawn-height 0.25 --course-seed 3 --offboard-altitude 1.5 --offboard-vx 0.5 \\
            --offboard-yaw-deg 90 --offboard-duration 8
 
-Utan --variant körs de tre standardbyggena från build_ab_variants.sh.
+Utan --variant körs standardbyggena från build_ab_variants.sh.
 Argument efter `--` går till sim:en i alla körningar, och de efter
 binären i en --variant bara till den varianten.
 
@@ -39,7 +39,7 @@ import ab_compare
 SIM_DIR = pathlib.Path(__file__).resolve().parent
 DEFAULT_ISAAC_PYTHON = pathlib.Path.home() / "ISAC" / ".venv" / "bin" / "python3"
 DEFAULT_VARIANT_DIR = pathlib.Path("/tmp/drone_ab")
-DEFAULT_VARIANTS = ["facit", "facit_attityd", "filter"]
+DEFAULT_VARIANTS = ["facit", "facit_attityd", "filter", "filter_utan_komp"]
 
 
 def parse_seeds(text: str) -> list[int]:

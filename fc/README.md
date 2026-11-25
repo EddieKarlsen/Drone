@@ -92,7 +92,11 @@ multilib och är verifierad fungerande.
   m·g och lutningskompensation), horisontell hastighet (PI → roll/pitch),
   attityd (P → rate) och rate (PID → moment). Gains i `default_config()`.
 - `src/estimator.hpp/.cpp`: komplementärfilter (Mahony) för attityden,
-  med biasskattning, accel-grind och snabb inriktning vid start.
+  med biasskattning, accel-grind, snabb inriktning vid start och
+  accelerationskompensation (`CONFIG_DRONE_ATTITUDE_ACCEL_COMP`, på som
+  standard): accelerometern jämförs med den förväntade specifika kraften,
+  med den horisontella accelerationen deriverad ur hastigheten
+  (`HorizontalAccel`).
   Begränsningarna (yaw utan magnetometer, accelerometern på en multirotor
   i luften) står i headern. `CONFIG_DRONE_ATTITUDE_GROUND_TRUTH` tar
   attityden från facit i stället, för felsökning. Estimator-tråden loggar
@@ -110,7 +114,10 @@ multilib och är verifierad fungerande.
   NaN/inf, begränsar fart (2 m/s) och höjd (0,3–5 m över marken), wrappar
   yaw och avgör timeout (0,5 s) i FC:ns egen tid. Ren C++.
 - `src/pid.hpp/.cpp`: PID för kaskaden. Anti-windup, D på mätvärdet med
-  valfritt lågpass, skydd mot NaN, dt ≤ 0 och glapp. Ren C++.
+  valfritt lågpass, börvärdesvikt på P-delen (2-DOF), skydd mot NaN,
+  dt ≤ 0 och glapp. Ren C++.
+- `analysis/stability.py`: stabilitetsanalys av kaskaden (Laplace,
+  frekvensplanet) med gainerna inlästa ur koden. Se "Stabilitetsanalys".
 - `tests/`: ztest-sviter, se "Tester".
 - `scripts/run_tests.sh`: kör enhetstesterna med twister och sanitizers.
 - `scripts/run_integration.sh`: bygger FC:n med sanitizers och kör
@@ -140,6 +147,65 @@ multilib och är verifierad fungerande.
   och host-sockets (NSOS) bara för native_sim. Vid portning byts de här
   mot en riktig board-overlay, och applikationskoden rörs inte.
 - `dts/bindings/`, `Kconfig`: bindings och Kconfig för drivrutinerna.
+
+## Stabilitetsanalys
+
+`analysis/stability.py` ställer upp kaskaden (rate → attityd → hastighet,
+och vz → höjd) som överföringsfunktioner med gainerna ur `default_config()`
+och trögheten ur `airframe.hpp`. Analysen följer alltså koden. Motorerna
+modelleras med samma fördröjning åt båda hållen (Isaac: 65 ms upp och 5 ms
+ner, så modellen är pessimistisk), och 20 ms tidsfördröjning för samplingen
+och gyrot. För varje loop skrivs överkorsning, fasmarginal,
+förstärkningsmarginal, känslighetstopp Ms och fördröjningsmarginal ut.
+Stabiliteten avgörs av de slutna polerna. Analysen görs nominellt, i ett
+värsta fall (motor τ = 100 ms, +20 % massa och tröghet, 30 ms fördröjning)
+och med en parameter ändrad i taget. Kräver numpy och scipy:
+
+```sh
+~/ISAC/.venv/bin/python3 fc/analysis/stability.py           # kodens gains
+~/ISAC/.venv/bin/python3 fc/analysis/stability.py --kp-att 3 1.5 --step
+```
+
+Kör den i ett skal utan `ncs-shell` (NCS-miljöns `PYTHONPATH` krockar med
+Isaac-venvet). `--step` ger hastighetsloopens stegsvar, som förutsade
+Isaacs översläng i OFFBOARD (18 %) exakt.
+
+**Analysen 2026-10-15** visade att attitydloopen låg för nära rate-loopen
+(5,5 mot 7,8 rad/s, tumregeln är minst 3 gånger). Rate-loopen begränsas av
+motorfördröjningen. I värsta fallet var attitydloopen nästan odämpad
+(fasmarginal 9°) och hastighetsloopen instabil. Closed-loop-testet med
+samma modellfel (`test_closed_loop_offboard_goto_worst_case`) bekräftade
+det: drönaren svängde upp sig till 49° lutning. Attityd-kp sänktes därför
+från 4 till 3 (yaw 2 → 1,5). Nominella marginaler därefter:
+
+| loop | ω_c | fasmarginal | förstärkningsmarginal | Ms |
+|---|---|---|---|---|
+| rate roll/pitch | 8 rad/s | 47° | 20 dB | 1,4 |
+| attityd roll/pitch | 4 rad/s | 67–70° | 11 dB | 1,7 |
+| attityd yaw | 2 rad/s | 71° | 11 dB | 1,7 |
+| hastighet x/y | 1,4 rad/s | 53° | 12 dB | 1,4 |
+| vz / höjd | 4,9 / 2,4 rad/s | 55° / 64° | 20 / 12 dB | 1,4 / 1,6 |
+
+I värsta fallet är alla loopar stabila (attityd 38°). Priset är en
+långsammare attitydloop: hastighetsöverslängen ökar nominellt från 18 till
+22 % i modellen.
+
+Överslängen vid ett hastighetssteg kommer från PI:ns nolla (−ki/kp =
+−1/3 rad/s, långt under överkorsningen), inte från stabiliteten. En ramp
+eller ett lågpass på börvärdet hjälper därför nästan inte (18 % med ramp i
+modellen). Hastighetsloopen har i stället börvärdesvikt b = 0,7
+(`pid::Config::setpoint_weight`): P-delen ser bara 0,7 av börvärdet, medan
+I-delen ser hela felet. Återkopplingen, och därmed stabiliteten och
+störningsdämpningen, är oförändrad. Överslängen går från 22 till 0 % i
+modellen (`--b` sveper vikten), och 90 % av farten nås efter 1,6 s i
+stället för 1,0 s. Closed-loop-testet: maxfart 1,86 → 1,51 m/s mot
+planerarens gräns 1,5. I Isaac (3 seeds, `runs/ab/setpoint_weight/`,
+parat mot kp 3 utan vikt): översläng i OFFBOARD 27 → 9 %, fart bakåt vid
+inbromsningen 105 → 4 mm/s, max lutning 75 → 59 mrad. Hastighetsfelet
+(RMS) ökar något (+9 mm/s, inte signifikant), eftersom farten byggs upp
+långsammare. Även farten i hover går ner (68 → 43 mm/s), eftersom hover-
+fasen efter OFFBOARD börjar med ett steg i börvärdet till 0. `sim/tests/test_stability_analysis.py` håller
+marginalerna och överslängen som regressionsskydd.
 
 ## Kompilatorflaggor
 
@@ -180,7 +246,10 @@ fc/scripts/run_tests.sh -s drone.fc.pid  # en svit
 - `tests/mixer/`: mixern (invers, tecken, desaturering).
 - `tests/estimator/`: filtret (initiering, stöt vid start, snabb
   inriktning, gyro följer rotation, konvergens mot accelerometern,
-  biasskattning och dess gräns, accel-grind, ogiltiga indata).
+  biasskattning och dess gräns, accel-grind, ogiltiga indata) och
+  accelerationskompensationen (lutningen står kvar i konstant acceleration
+  i sidled, utan kompensation dras den mot plant, a_w = 0 ger samma som
+  utan, NaN ignoreras) samt derivatan ur hastigheten.
 - `tests/altitude/`: höjdfiltret (initiering, stigning utan eftersläpning,
   rotation till världsramen, konvergens, biasskattning och dess gräns,
   brus mot analysen, grind, återställningar, ogiltiga indata).
@@ -194,9 +263,12 @@ fc/scripts/run_tests.sh -s drone.fc.pid  # en svit
   (modellens IMU med brus och, i det robusta fallet, gyrobias). Tre
   fall har även höjdfiltret i loopen (barometer brusfri, σ = 0,5 m, och
   robust med drift), och skriver ut höjdskattningens fel och tiderna för
-  arm, landning, touchdown och disarm. Två closed-loop-tester flyger i
+  arm, landning, touchdown och disarm. Fyra closed-loop-tester flyger i
   OFFBOARD: en planerare med facit flyger till en punkt 3,6 m bort och
-  0,5 m upp med kursen 90°, utan och med filtren i loopen. Två tester
+  0,5 m upp med kursen 90°, utan och med filtren i loopen, med filtren men
+  utan accelerationskompensation, och i stabilitetsanalysens värsta fall
+  (långsamma motorer, +20 % massa och tröghet, 20 ms fördröjning; modellen
+  har fördröjning och tröghetsfel för det). Två tester
   flyger barometerscenarierna (nominellt och robust) med 20 seeds för
   bruset, skriver ut fördelningen (medel, p95, sämsta) av höjdfel,
   höjdskattningens RMS och glidning, och kräver att varje seed klarar
@@ -213,7 +285,7 @@ fc/scripts/run_tests.sh -s drone.fc.pid  # en svit
 - `tests/offboard/`: offboard-mottagaren (giltighet, timeout, kastade
   paket, fart- och höjdgräns, yaw-wrap). Mutationskontrollerad.
 - `tests/pid/`: PID:en (P/I/D var för sig, anti-windup, D på mätvärdet,
-  D-filter, skydd mot NaN, dt ≤ 0 och glapp). Den innehåller också ett
+  D-filter, börvärdesvikt, skydd mot NaN, dt ≤ 0 och glapp). Den innehåller också ett
   closed-loop-test av rate-loopen mot en modell med drönarens tröghet,
   motorfördröjning och ett störmoment.
 
@@ -300,12 +372,18 @@ Hastighet och inte position som börvärde: kaskaden har redan en
 hastighetsloop, medan en positionsloop kräver en positionsskattning som
 inte finns utan facit.
 
-**Känd begränsning:** under acceleration i sidled mäter accelerometern
-bara thrusten, och attitydfiltret drar skattningen mot "plant" (70–90
-mrad fel mitt i accelerationen, se `src/estimator.hpp`). Med filtret i
-loopen slår hastigheten över (1,9 m/s mot 1,25) och positionen svänger in
-långsamt (±0,4 m). Med attityd från facit når drönaren målet på 24 mm.
-Se `tests/control`, `test_closed_loop_offboard_goto_with_filters`.
+**Acceleration i sidled:** accelerometern mäter då bara thrusten, och
+utan kompensation drar attitydfiltret skattningen mot "plant" (70–90 mrad
+fel mitt i accelerationen). Accelerationskompensationen
+(`CONFIG_DRONE_ATTITUDE_ACCEL_COMP`, `src/estimator.hpp`) tar bort det.
+Uppmätt 2026-10-15 i Isaac (3 seeds, `../sim/ab_run.py`, samma flygning som
+diagnosen i `../NEXT_STEPS.md`): överslängen i OFFBOARD 51 % → 18 % (facit
+21 %), farten bakåt vid inbromsningen 304 → 85 mm/s (facit 88), roll/pitch-
+felet 13 → 1 mrad RMS, och farten i hover 182 → 59 mm/s (facit 59). I
+closed-loop-testet: 156 → 19 mm från målet (facit 24). Överslängen som
+finns kvar är regulatorns egen, som med facit. Hastigheten kommer i sim
+från facit; på hårdvara (GPS, optiskt flöde) är den brusigare, och
+derivatans lågpass (`HorizontalAccelConfig::tau_s`) får avvägas därefter.
 
 Failsafe stänger av motorerna och låser sig tills sensorerna varit friska
 i 1 s. Därefter krävs en ny arm, och uppdraget armar inte om. Utlösare:

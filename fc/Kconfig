@@ -109,6 +109,16 @@ config DRONE_ATTITUDE_GROUND_TRUTH
 	  För felsökning: isolerar regleringen från skattningen. Filtret
 	  körs ändå, så att skattningsfelet syns i loggen.
 
+config DRONE_ATTITUDE_ACCEL_COMP
+	bool "Accelerationskompensation i attitydfiltret"
+	default y
+	help
+	  Attitydfiltret jämför accelerometern med den förväntade specifika
+	  kraften (horisontell acceleration, deriverad ur hastigheten, plus
+	  gravitationen) i stället för bara med gravitationen. Utan den dras
+	  skattningen mot "plant" under acceleration i sidled (estimator.hpp).
+	  Stäng av för att jämföra (A/B).
+
 config DRONE_ALTITUDE_GROUND_TRUTH
 	bool "Ta höjd och vz från sim:ens facit i stället för höjdfiltret"
 	help

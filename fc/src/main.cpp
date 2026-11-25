@@ -152,6 +152,9 @@ void sensor_thread_fn(void *, void *, void *)
 
 estimator::AttitudeFilter attitude_filter{estimator::Config{}};
 estimator::AltitudeFilter altitude_filter{estimator::AltitudeConfig{}};
+// Horisontell acceleration för attitydfiltrets accelerationskompensation,
+// deriverad ur samma hastighet som regleringen flyger på.
+estimator::HorizontalAccel accel_xy{estimator::HorizontalAccelConfig{}};
 // Loggprefix: syns det "(skugga)" flyger regleringen på facit.
 constexpr const char *kAltitudeMode =
     IS_ENABLED(CONFIG_DRONE_ALTITUDE_GROUND_TRUTH) ? " (skugga)" : "";
@@ -174,7 +177,8 @@ bool read_baro(float &pressure_pa, int64_t &timestamp_us)
 }
 
 // Attityd och rates från komplementärfiltret på gyro och accelerometer
-// (estimator.hpp). Med CONFIG_DRONE_ATTITUDE_GROUND_TRUTH används facit även
+// (estimator.hpp), med accelerationskompensation från den horisontella
+// hastigheten (CONFIG_DRONE_ATTITUDE_ACCEL_COMP). Med CONFIG_DRONE_ATTITUDE_GROUND_TRUTH används facit även
 // för attityden.
 //
 // Höjd och vz från höjdfiltret (altitude.hpp) på accelerometern,
@@ -200,7 +204,9 @@ void estimator_thread_fn(void *, void *, void *)
             const float dt_s =
                 attitude_filter.initialized() ? float(frame.imu.timestamp_us - last_us) * 1e-6f : 0.0f;
             last_us = frame.imu.timestamp_us;
-            attitude_filter.update(frame.imu.accel, frame.imu.gyro, dt_s);
+            accel_xy.update(frame.truth.vel_m_s, dt_s);
+            const bool comp = IS_ENABLED(CONFIG_DRONE_ATTITUDE_ACCEL_COMP) && accel_xy.valid();
+            attitude_filter.update(frame.imu.accel, frame.imu.gyro, dt_s, comp ? accel_xy.accel() : nullptr);
 
             // Prediktera fram till det här samplet, korrigera sedan med
             // barometern. Initieras först när attityden finns.

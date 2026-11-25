@@ -4,7 +4,15 @@
 // PID-regulator för kaskaden (rate -> attityd -> höjd). Ren C++ utan
 // Zephyr-beroenden och utan heap, som mixern.
 //
-//   u = kp·e + I + D + feedforward,  e = setpoint - measurement
+//   u = kp·(b·setpoint − measurement) + I + D + feedforward
+//   I = ∑ ki·e·dt,  e = setpoint − measurement
+//
+// - Börvärdesvikten b (setpoint_weight, 0..1, standard 1) gör regulatorn
+//   till en 2-DOF-PID: P-delen ser bara b·börvärdet, I-delen hela felet.
+//   Återkopplingen är densamma (samma stabilitet och störningsdämpning),
+//   men ett steg i börvärdet slår inte igenom lika hårt. Med en PI ger
+//   nollan i −ki/kp annars översläng hur mjukt börvärdet än kommer, se
+//   ../analysis/stability.py.
 //
 // - I lagras i utsignalens enhet (∑ ki·e·dt), så att ändrad ki inte ger ett
 //   hopp i utsignalen.
@@ -23,6 +31,7 @@ struct Config {
     float kp = 0.0f;
     float ki = 0.0f;
     float kd = 0.0f;
+    float setpoint_weight = 1.0f;  // b: P-delen ser b·setpoint
     float out_min = -1.0f;
     float out_max = 1.0f;
     float d_cutoff_hz = 0.0f;  // lågpass på D, 0 = ofiltrerad

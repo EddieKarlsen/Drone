@@ -78,6 +78,71 @@ ZTEST(pid, test_feedforward_is_clamped)
     assert_near(p.update(0.0f, 0.0f, kDt, 12.0f), 5.0f, kTol);
 }
 
+// --- Börvärdesvikt (2-DOF) --------------------------------------------------------
+//
+// P-delen ser b·börvärdet: u = kp·(b·r − y) + I. I-delen ser hela felet, så
+// att regulatorn ändå når börvärdet.
+
+ZTEST(pid, test_setpoint_weight_defaults_to_one)
+{
+    zassert_within(pid::Config{}.setpoint_weight, 1.0f, 0.0f);
+}
+
+ZTEST(pid, test_setpoint_weight_scales_setpoint_in_p)
+{
+    pid::Config c = p_only(2.0f);
+    c.setpoint_weight = 0.5f;
+    pid::Pid p(c);
+    // kp·(b·r − y) = 2·(0,5·1 − 0,25)
+    assert_near(p.update(1.0f, 0.25f, kDt), 0.5f, kTol);
+}
+
+// I-delen integrerar hela felet r − y, inte b·r − y.
+ZTEST(pid, test_setpoint_weight_does_not_change_integral)
+{
+    pid::Config c = p_only(0.0f);
+    c.ki = 3.0f;
+    c.setpoint_weight = 0.3f;
+    pid::Pid p(c);
+    for (int i = 0; i < 50; i++) {
+        p.update(1.0f, 0.5f, kDt);
+    }
+    zassert_within(p.integral(), 0.75f, 1e-4f);
+}
+
+// Med börvärdet 0 (hover) gör vikten ingen skillnad: återkopplingen, och
+// därmed stabiliteten och störningsdämpningen, är densamma.
+ZTEST(pid, test_setpoint_weight_does_not_change_feedback)
+{
+    pid::Config c = p_only(1.5f);
+    c.ki = 0.5f;
+    c.kd = 0.1f;
+    pid::Config cw = c;
+    cw.setpoint_weight = 0.7f;
+    pid::Pid a(c), b(cw);
+    for (int i = 0; i < 200; i++) {
+        const float y = 0.3f * sinf(float(i) * 0.1f);
+        const float ua = a.update(0.0f, y, kDt);
+        assert_near(b.update(0.0f, y, kDt), ua, kTol);
+    }
+}
+
+// Anti-windup gäller fortfarande: mättad utsignal och fel åt samma håll
+// ger ingen integration, även när P-delen är nedviktad.
+ZTEST(pid, test_setpoint_weight_keeps_anti_windup)
+{
+    pid::Config c = p_only(1.0f);
+    c.ki = 10.0f;
+    c.out_max = 0.5f;
+    c.setpoint_weight = 0.5f;
+    pid::Pid p(c);
+    for (int i = 0; i < 100; i++) {
+        p.update(2.0f, 0.0f, kDt);
+    }
+    zassert_true(p.saturated());
+    zassert_true(p.integral() <= 0.5f, "I %f", double(p.integral()));
+}
+
 ZTEST(pid, test_integral_accumulates)
 {
     pid::Config c = p_only(0.0f);

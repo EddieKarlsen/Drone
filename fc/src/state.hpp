@@ -37,4 +37,13 @@ inline void world_up_in_body(const float q[4], float up[3])
     up[2] = w * w - x * x - y * y + z * z;
 }
 
+// En världsvektor uttryckt i kroppsramen: R(q)ᵀ·v.
+inline void world_to_body(const float q[4], const float v[3], float out[3])
+{
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    out[0] = (1.0f - 2.0f * (y * y + z * z)) * v[0] + 2.0f * (x * y + w * z) * v[1] + 2.0f * (x * z - w * y) * v[2];
+    out[1] = 2.0f * (x * y - w * z) * v[0] + (1.0f - 2.0f * (x * x + z * z)) * v[1] + 2.0f * (y * z + w * x) * v[2];
+    out[2] = 2.0f * (x * z + w * y) * v[0] + 2.0f * (y * z - w * x) * v[1] + (1.0f - 2.0f * (x * x + y * y)) * v[2];
+}
+
 #endif /* DRONE_FC_STATE_HPP_ */

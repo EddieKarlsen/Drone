@@ -234,10 +234,13 @@ ZTEST(control, test_velocity_setpoint_tilts_toward_it)
     }
 }
 
-// Rör sig drönaren redan med börvärdet ska hastighetsloopen inte luta den.
+// Rör sig drönaren redan med börvärdet ska hastighetsloopen inte luta den
+// (utan börvärdesvikt: då är P-delen noll när felet är noll).
 ZTEST(control, test_velocity_setpoint_reached_gives_level)
 {
-    control::FlightController fc(control::default_config());
+    control::Config cfg = control::default_config();
+    cfg.velocity.setpoint_weight = 1.0f;
+    control::FlightController fc(cfg);
     fc.reset(0.0f);
     StateEstimate s = level();
     s.velocity_xy_m_s[0] = 1.0f;
@@ -245,6 +248,23 @@ ZTEST(control, test_velocity_setpoint_reached_gives_level)
     const mixer::Wrench w = fc.update(s, setpoint(1.0f, 1.0f, -0.5f), kDt);
     zassert_within(w.torque_nm[0], 0.0f, 1e-6f);
     zassert_within(w.torque_nm[1], 0.0f, 1e-6f);
+}
+
+// Med börvärdesvikt b ser P-delen b·börvärdet. En nystartad regulator som
+// redan har farten r bromsar därför först med kp·(1 − b)·r, tills I-delen
+// har byggt upp samma värde. Jämvikten i closed loop är densamma (v = r,
+// I = kp·(1 − b)·r), se test_closed_loop_offboard_goto.
+ZTEST(control, test_velocity_setpoint_weight_brakes_until_integral_builds)
+{
+    const control::Config cfg = control::default_config();
+    zassert_true(cfg.velocity.setpoint_weight < 1.0f);
+    control::FlightController fc(cfg);
+    fc.reset(0.0f);
+    StateEstimate s = level();
+    s.velocity_xy_m_s[0] = 1.0f;
+    const mixer::Wrench w = fc.update(s, setpoint(1.0f, 1.0f, 0.0f), kDt);
+    zassert_true(w.torque_nm[1] < 0.0f, "ska bromsa i x (negativ pitch): %f", double(w.torque_nm[1]));
+    zassert_within(w.torque_nm[0], 0.0f, 1e-6f);
 }
 
 // Den gamla signaturen är hastighet 0 och låst yaw.
@@ -308,6 +328,13 @@ struct Quad {
     float thrust[airframe::kNumRotors] = {};
     float mass_kg = airframe::kMassKg;
     float tau_up_s = 0.08f;
+    float tau_down_s = 0.005f;
+    float inertia_scale = 1.0f;  // verklig tröghet / airframe.hpp
+    // Tidsfördröjning i hela steg mellan kommando och motorer (filter, ESC,
+    // kommunikation). 0 = kommandot gäller redan under nästa steg.
+    int delay_steps = 0;
+    static constexpr int kMaxDelaySteps = 4;
+    float delayed[kMaxDelaySteps][airframe::kNumRotors] = {};
     float disturbance_nm[3] = {0.02f, -0.015f, 0.01f};
     float acc_w[3] = {};  // verklig acceleration senaste delsteget (värld)
     // Medelacceleration över senaste steget (värld), = Δv/dt. Det är vad
@@ -325,8 +352,22 @@ struct Quad {
     float baro_noise = 0.5f;      // m
     float baro_drift_m_s = 0.0f;  // m/s
 
-    void step(const float (&cmd)[airframe::kNumRotors], float dt)
+    void step(const float (&cmd_in)[airframe::kNumRotors], float dt)
     {
+        // Fördröjningen: kör det äldsta kommandot i kön, lägg det nya sist.
+        float cmd[airframe::kNumRotors];
+        for (int i = 0; i < airframe::kNumRotors; i++) {
+            cmd[i] = cmd_in[i];
+        }
+        if (delay_steps > 0) {
+            for (int i = 0; i < airframe::kNumRotors; i++) {
+                cmd[i] = delayed[0][i];
+                for (int d = 0; d + 1 < delay_steps; d++) {
+                    delayed[d][i] = delayed[d + 1][i];
+                }
+                delayed[delay_steps - 1][i] = cmd_in[i];
+            }
+        }
         constexpr int kSub = 10;
         const float h = dt / kSub;
         const float v0[3] = {vel[0], vel[1], vel[2]};
@@ -344,7 +385,7 @@ struct Quad {
         float tq[3] = {disturbance_nm[0], disturbance_nm[1], disturbance_nm[2]};
         for (int i = 0; i < airframe::kNumRotors; i++) {
             const float target = fminf(fmaxf(cmd[i], airframe::kThrustMinN), airframe::kThrustMaxN);
-            const float tau = target > thrust[i] ? tau_up_s : 0.005f;
+            const float tau = target > thrust[i] ? tau_up_s : tau_down_s;
             float rpm = sqrtf(thrust[i]);
             rpm += (sqrtf(target) - rpm) * h / tau;
             thrust[i] = rpm * rpm;
@@ -356,7 +397,8 @@ struct Quad {
         }
 
         // ω' = I⁻¹ (τ - ω × Iω)
-        const float *in = airframe::kInertiaKgM2;
+        const float in[3] = {airframe::kInertiaKgM2[0] * inertia_scale, airframe::kInertiaKgM2[1] * inertia_scale,
+                             airframe::kInertiaKgM2[2] * inertia_scale};
         const float iw[3] = {in[0] * w[0], in[1] * w[1], in[2] * w[2]};
         const float gyro[3] = {w[1] * iw[2] - w[2] * iw[1], w[2] * iw[0] - w[0] * iw[2],
                                w[0] * iw[1] - w[1] * iw[0]};
@@ -480,6 +522,8 @@ struct FlightLog {
     bool mission_done = false;
     // Sista steget i OFFBOARD: verklig position och kurs.
     bool offboard = false;
+    float offboard_max_speed_m_s = 0.0f;  // största horisontella fart i OFFBOARD
+    float offboard_est_err_rad = 0.0f;    // största roll/pitch-fel i OFFBOARD
     float offboard_end_pos[3] = {};
     float offboard_end_yaw_rad = 0.0f;
     commander::Mode final_mode = commander::Mode::kDisarmed;
@@ -504,12 +548,17 @@ struct FlightLog {
 //
 // planner (valfri) spelar companion computer: den får modellens facit och
 // tiden och ger ett offboard-börvärde, som i FC:n kommer från offboard.hpp.
+//
+// accel_comp: attitydfiltret får den horisontella accelerationen, deriverad
+// ur hastigheten som FC:n flyger på (facit, som i sim:en), precis som i
+// FC:ns estimator-tråd.
 using Planner = commander::OffboardSetpoint (*)(const Quad &quad, int64_t t_us);
 
 FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, bool use_baro = false,
-                      Planner planner = nullptr)
+                      Planner planner = nullptr, bool accel_comp = true)
 {
     estimator::AttitudeFilter filter{estimator::Config{}};
+    estimator::HorizontalAccel accel_xy{estimator::HorizontalAccelConfig{}};
     estimator::AltitudeFilter alt_filter{estimator::AltitudeConfig{}};
     commander::Commander cmdr{commander::Config{}};
     commander::Mission mission{commander::Mission::Config{}};
@@ -531,7 +580,8 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, boo
             quad.imu(gyro, accel);
         }
         if (use_filter) {
-            filter.update(accel, gyro, kDt);
+            accel_xy.update(truth.velocity_xy_m_s, kDt);
+            filter.update(accel, gyro, kDt, accel_comp && accel_xy.valid() ? accel_xy.accel() : nullptr);
             filter.euler(s.attitude_rad);
             for (int a = 0; a < 3; a++) {
                 s.rate_rad_s[a] = filter.rate()[a];
@@ -617,6 +667,11 @@ FlightLog fly_mission(Quad &quad, float duration_s, bool use_filter = false, boo
                 log.offboard_end_pos[a] = quad.pos[a];
             }
             log.offboard_end_yaw_rad = truth.attitude_rad[2];
+            log.offboard_max_speed_m_s = fmaxf(log.offboard_max_speed_m_s, sqrtf(quad.vel[0] * quad.vel[0] +
+                                                                                 quad.vel[1] * quad.vel[1]));
+            log.offboard_est_err_rad =
+                fmaxf(log.offboard_est_err_rad, fmaxf(fabsf(s.attitude_rad[0] - truth.attitude_rad[0]),
+                                                      fabsf(s.attitude_rad[1] - truth.attitude_rad[1])));
         }
         if (o.mode == commander::Mode::kHover) {
             log.reached_hover = true;
@@ -931,10 +986,11 @@ void check_offboard_flight(const FlightLog &log, const Quad &quad, const char *n
                                 powf(log.offboard_end_pos[1] - kTarget[1], 2.0f));
     const float landed_err = sqrtf(powf(quad.pos[0] - kTarget[0], 2.0f) + powf(quad.pos[1] - kTarget[1], 2.0f));
     TC_PRINT("%s: slut på offboard: fel %d mm i x/y, höjd %d mm, kurs %d mrad; landad %d mm från "
-             "målet; max lutning %d mrad, topp %d mm\n",
+             "målet; max lutning %d mrad, topp %d mm, max fart %d mm/s, skattningsfel %d mrad\n",
              name, int(end_err * 1000), int(log.offboard_end_pos[2] * 1000),
              int(log.offboard_end_yaw_rad * 1000), int(landed_err * 1000), int(log.max_tilt_rad * 1000),
-             int(log.max_alt_m * 1000));
+             int(log.max_alt_m * 1000), int(log.offboard_max_speed_m_s * 1000),
+             int(log.offboard_est_err_rad * 1000));
     zassert_true(log.offboard, "%s: kom aldrig till OFFBOARD", name);
     zassert_false(log.failsafe, "%s: failsafe", name);
     zassert_true(log.mission_done, "%s: uppdraget ska vara klart", name);
@@ -955,22 +1011,69 @@ ZTEST(control, test_closed_loop_offboard_goto)
     const FlightLog log = fly_mission(quad, 30.0f, false, false, goto_planner);
     check_offboard_flight(log, quad, "offboard", 0.1f, 0.25f);
     zassert_true(fabsf(log.offboard_end_pos[2] - kTarget[2]) < 0.05f, "höjd");
+    // Planeraren begränsar börvärdet till 1,5 m/s. Med börvärdesvikten slår
+    // farten knappt över (1,53 m/s; 1,86 utan, 2026-10-15).
+    zassert_true(log.offboard_max_speed_m_s < 1.6f, "fart %f", double(log.offboard_max_speed_m_s));
 }
 
-// Hela skattningen i loopen (attityd- och höjdfilter, barometer med brus).
-// Höjden är skattad, så den verkliga höjden avviker som i hover (±0,3 m).
-//
-// Gränsen i x/y är lös med avsikt. Under acceleration i sidled mäter
-// accelerometern bara thrusten, och attitydfiltret drar då skattningen mot
-// "plant" (se estimator.hpp, begränsningar): mitt i accelerationen är
-// felet 70–90 mrad. Regulatorn lutar för mycket, hastigheten slår över
-// (1,9 m/s mot börvärdet 1,25) och positionen svänger in långsamt runt
-// målet (±0,4 m, period ca 4 s). Uppmätt 2026-10-13: 156 mm från målet när
-// planeraren slutar, 278 mm efter landningen. Utan filtret: 24 mm.
+// Värsta fallet i stabilitetsanalysen (fc/analysis/stability.py): +20 %
+// massa och tröghet, långsamma motorer åt båda hållen (τ = 100 ms; Isaacs
+// är 5 ms nedåt, vilket ger mycket mer marginal) och 20 ms fördröjning
+// mellan kommando och motorer. Attityden från facit, så att det är
+// regulatorn som provas, och offboard-manövern exciterar hastighetsloopen.
+// Med attityd-kp 4 svängde drönaren upp sig till 854 mrad lutning i hover
+// (2026-10-15), som analysen förutsade (attitydloopen nästan odämpad,
+// hastighetsloopen instabil).
+ZTEST(control, test_closed_loop_offboard_goto_worst_case)
+{
+    Quad quad;
+    quad.mass_kg = 1.2f * airframe::kMassKg;
+    quad.inertia_scale = 1.2f;
+    quad.tau_up_s = 0.1f;
+    quad.tau_down_s = 0.1f;
+    quad.delay_steps = 2;
+    quad.disturbance_nm[0] = 0.05f;
+    quad.disturbance_nm[1] = -0.05f;
+    const FlightLog log = fly_mission(quad, 30.0f, false, false, goto_planner);
+    check_offboard_flight(log, quad, "värsta", 0.15f, 0.3f);
+    zassert_true(log.hover_tilt_rad < 3.0f * kDeg, "lutning i hover %f", double(log.hover_tilt_rad));
+}
+
+// Hela skattningen i loopen (attityd- och höjdfilter, barometer med brus),
+// med accelerationskompensation i attitydfiltret. Höjden är skattad, så den
+// verkliga höjden avviker som i hover (±0,3 m). I x/y ska flygningen se ut
+// som med facit. Uppmätt 2026-10-15 med attityd-kp 3 och börvärdesvikt 0,7:
+// 19 mm från målet (facit 17), max fart 1,51 m/s (facit 1,53; planerarens
+// gräns är 1,5) och skattningsfel högst 3 mrad (utan kompensation 100).
+// Utan börvärdesvikten var maxfarten 1,86 m/s. Att farten går över planerarens
+// 1,5 m/s även med facit är regulatorns egen översläng, inte filtret.
 ZTEST(control, test_closed_loop_offboard_goto_with_filters)
 {
     Quad quad;
     const FlightLog log = fly_mission(quad, 30.0f, true, true, goto_planner);
-    check_offboard_flight(log, quad, "offboard filter", 0.5f, 0.5f);
+    check_offboard_flight(log, quad, "offboard filter", 0.1f, 0.5f);
     zassert_true(fabsf(log.offboard_end_pos[2] - kTarget[2]) < 0.4f, "höjd");
+    zassert_true(log.offboard_max_speed_m_s < 1.6f, "fart %f", double(log.offboard_max_speed_m_s));
+    zassert_true(log.offboard_est_err_rad < 2.0f * kDeg, "skattningsfel %f", double(log.offboard_est_err_rad));
+}
+
+// Samma flygning utan kompensation: problemet som den tar bort. Under
+// acceleration i sidled mäter accelerometern bara thrusten, och filtret
+// drar skattningen mot "plant" (ca 100 mrad fel). Regulatorn lutar för
+// mycket, hastigheten slår över och positionen svänger in långsamt runt
+// målet. Uppmätt 2026-10-15 med attityd-kp 3: 434 mm från målet när
+// planeraren slutar, 635 mm efter landningen, max fart 2,47 m/s (med
+// kompensation: 34 mm, 64 mm, 1,86 m/s). Med kp 4: 156 mm, 278 mm, 2,33 m/s.
+// Testet kräver bara att felet syns och att uppdraget ändå avslutas säkert.
+ZTEST(control, test_closed_loop_offboard_goto_with_filters_no_accel_comp)
+{
+    Quad quad;
+    const FlightLog log = fly_mission(quad, 30.0f, true, true, goto_planner, false);
+    TC_PRINT("offboard filter utan komp: max fart %d mm/s, skattningsfel %d mrad, landad %d mm från start\n",
+             int(log.offboard_max_speed_m_s * 1000), int(log.offboard_est_err_rad * 1000),
+             int(sqrtf(quad.pos[0] * quad.pos[0] + quad.pos[1] * quad.pos[1]) * 1000));
+    zassert_true(log.offboard, "kom aldrig till OFFBOARD");
+    zassert_false(log.failsafe, "failsafe");
+    zassert_true(log.mission_done, "uppdraget ska vara klart");
+    zassert_true(log.offboard_est_err_rad > 3.0f * kDeg, "felet ska synas utan kompensation");
 }
