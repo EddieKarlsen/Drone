@@ -72,6 +72,9 @@ public:
     // Senaste börvärden (för loggning).
     float climb_setpoint_m_s() const { return climb_sp_; }
     float thrust_n() const { return thrust_n_; }
+    // The heading the controller holds, in [-π, π]: locked at reset(), then
+    // the latest planner setpoint, held after the planner stops.
+    float yaw_setpoint_rad() const { return wrap_pi(yaw_sp_); }
 
 private:
     Config cfg_;

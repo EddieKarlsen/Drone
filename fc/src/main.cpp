@@ -450,7 +450,9 @@ void send_telemetry(const EstimatorOutput &est, const ControlOutput &out)
     pkt.altitude_setpoint_m = o.altitude_setpoint_m;
     pkt.velocity_setpoint_xy[0] = o.velocity_setpoint_m_s[0];
     pkt.velocity_setpoint_xy[1] = o.velocity_setpoint_m_s[1];
-    pkt.yaw_setpoint_rad = o.yaw_setpoint_rad;
+    // From the controller, not the commander: the commander only has a yaw
+    // setpoint in OFFBOARD, while the controller holds a heading throughout.
+    pkt.yaw_setpoint_rad = o.control_active ? flight_controller.yaw_setpoint_rad() : 0.0f;
     pkt.thrust_n = o.control_active ? flight_controller.thrust_n() : 0.0f;
     pkt.climb_setpoint_m_s = o.control_active ? flight_controller.climb_setpoint_m_s() : 0.0f;
     telemetry_send(&pkt);

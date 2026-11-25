@@ -21,7 +21,7 @@
  *   float  filter_climb_rate_m_s
  *   float  altitude_setpoint_m
  *   float  velocity_setpoint_xy[2] m/s, världsram (OFFBOARD, annars 0)
- *   float  yaw_setpoint_rad
+ *   float  yaw_setpoint_rad        heading the controller holds, 0 when it is off
  *   float  thrust_n                regulatorns totala thrust, 0 när den är av
  *   float  climb_setpoint_m_s      höjdloopens vz-börvärde, 0 när den är av
  */

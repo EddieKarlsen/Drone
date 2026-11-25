@@ -12,6 +12,7 @@ Portarna är de fasta från devicetree och Kconfig (5601–5605), så Isaac
 eller fake_sim.py får inte köra samtidigt.
 """
 
+import csv
 import json
 import math
 import os
@@ -626,6 +627,55 @@ def test_recorded_mission_against_fake_sim(fc, tmp_path):
     assert s["estimation"]["alt_err"]["rms"] < 0.02, s["estimation"]
     assert s["estimation"]["vz_err"]["rms"] < 0.03, s["estimation"]
     assert s["offboard"]["duration_s"] > 3.0
+
+
+# The telemetry reports the yaw setpoint the controller flies, not just the
+# planner's: the heading locked at takeoff, the planner's heading in
+# OFFBOARD, and that heading held through HOVER and LAND afterwards.
+# fake_sim has no yaw dynamics, so only the setpoint is checked.
+def test_yaw_setpoint_telemetry_held_after_offboard(fc, tmp_path):
+    out = subprocess.run(
+        [
+            sys.executable,
+            str(SIM_DIR / "fake_sim.py"),
+            "--duration",
+            "40",
+            "--stop-when-done",
+            "--baro-sigma",
+            "0",
+            "--baro-drift",
+            "0",
+            "--record",
+            str(tmp_path / "rec"),
+            "--offboard-altitude",
+            "1.5",
+            "--offboard-yaw-deg",
+            "90",
+            "--offboard-end",
+            "10",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert out.returncode == 0, out.stderr
+    with open(tmp_path / "rec" / "steps.csv", newline="") as f:
+        rows = list(csv.DictReader(f))
+    modes = [r["mode"] for r in rows]
+    first_offboard = modes.index("OFFBOARD")
+    after = rows[first_offboard:]
+
+    def max_err(mode, part, expected):
+        values = [float(r["yaw_sp"]) for r in part if r["mode"] == mode]
+        assert values, mode
+        return max(abs(v - expected) for v in values)
+
+    # Locked at takeoff from the estimated heading, which stays near 0 here.
+    assert max_err("TAKEOFF", rows, 0.0) < 0.01
+    for mode in ("OFFBOARD", "HOVER", "LAND"):
+        assert max_err(mode, after, math.pi / 2) < 1e-4, mode
+    # Controller off: reported as 0, like thrust.
+    assert max_err("DISARMED", after, 0.0) == 0.0
 
 
 # ab_run.py från början till slut mot fake_sim.py: två varianter (samma
