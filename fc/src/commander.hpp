@@ -25,13 +25,14 @@
 //
 // Disarm accepteras i alla lägen (nödstopp).
 //
-// OFFBOARD: en process utanför FC:n (companion computer, planeraren) styr
-// med hastighet i x/y, höjd och yaw (OffboardSetpoint). Nås bara från HOVER
-// och bara med ett giltigt börvärde. Slutar börvärdena komma (offboard.hpp
-// avgör det) går commandern tillbaka till HOVER på uppmätt höjd, i stället
-// för att stänga av motorerna: drönaren håller sig stilla och kan landas.
-// Failsafe gäller som i alla armerade lägen. Höjden är relativ markhöjden
-// vid arm, så att planeraren inte behöver känna till barometerns offset.
+// OFFBOARD: a process outside the FC (companion computer, the planner)
+// commands x/y velocity, altitude and yaw (OffboardSetpoint). Entered only
+// from HOVER and only with a valid setpoint. When the setpoints stop
+// (offboard.hpp decides) the commander returns to HOVER instead of cutting
+// the motors: velocity 0, the planner's last altitude and heading held, so
+// the drone stays put and can be landed. Failsafe applies as in every armed
+// mode. Altitude is relative to the ground at arm, so the planner need not
+// know the barometer offset.
 //
 // Landningsdetektering: i LAND rampas höjdbörvärdet nedåt förbi marken, så
 // regulatorn begär hela tiden att sjunka. Landad = "begär nedåt men rör sig
